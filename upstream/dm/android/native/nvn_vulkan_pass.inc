@@ -27,7 +27,7 @@ static VkPipelineLayout graphics_layout_get(shader_entry *vs,shader_entry *fs) {
     VK_CHECK(vkCreatePipelineLayout(device,&info,NULL,&entry->layout));entry->next=graphics_layouts[bucket];graphics_layouts[bucket]=entry;graphics_layout_creations++;VkPipelineLayout layout=entry->layout;pthread_mutex_unlock(&graphics_object_lock);return layout;
 }
 typedef struct {
-    uint32_t attachments,colors,depth,color_indices[8];VkFormat formats[9];uint32_t load[9],stencil_load[9];
+    uint32_t attachments,colors,depth,color_indices[8];VkFormat formats[9];uint32_t load[9],stencil_load[9],store[9],stencil_store[9],layouts[9];
 } graphics_pass_key;
 typedef struct graphics_pass_entry { graphics_pass_key key;VkRenderPass pass;struct graphics_pass_entry *next; } graphics_pass_entry;
 static graphics_pass_entry *graphics_passes[256];
@@ -39,9 +39,13 @@ typedef struct graphics_frame_entry {
 } graphics_frame_entry;
 static graphics_frame_entry *graphics_frames[1024],*graphics_active_frame;
 static uint32_t graphics_active_query;
+static int graphics_active_query_open;
 static graphics_pass_key graphics_pass_key_make(unsigned count,unsigned ncolors,const VkAttachmentDescription *attachments,const VkAttachmentReference *colors,VkAttachmentReference depth) {
     graphics_pass_key key={.attachments=count,.colors=ncolors,.depth=depth.attachment};
-    for(unsigned i=0;i<count;i++){key.formats[i]=attachments[i].format;key.load[i]=attachments[i].loadOp;key.stencil_load[i]=attachments[i].stencilLoadOp;}
+    for(unsigned i=0;i<count;i++){
+        key.formats[i]=attachments[i].format;key.load[i]=attachments[i].loadOp;key.stencil_load[i]=attachments[i].stencilLoadOp;
+        key.store[i]=attachments[i].storeOp;key.stencil_store[i]=attachments[i].stencilStoreOp;key.layouts[i]=attachments[i].initialLayout;
+    }
     for(unsigned i=0;i<ncolors;i++)key.color_indices[i]=colors[i].attachment;return key;
 }
 static graphics_pass_entry *graphics_pass_get(graphics_pass_key key,const VkAttachmentDescription *attachments,const VkAttachmentReference *colors,VkAttachmentReference depth,int fatal) {
@@ -80,24 +84,44 @@ static int graphics_pass_matches(const graphics_pass_key *key,const VkImageView 
     // LOAD applies only at pass begin; an active pass may retain draws following its first DONT_CARE load.
     return frame->width==width&&frame->height==height&&active->attachments==key->attachments&&active->colors==key->colors&&active->depth==key->depth
         &&!memcmp(active->color_indices,key->color_indices,sizeof key->color_indices)&&!memcmp(active->formats,key->formats,sizeof key->formats)
+        &&!memcmp(active->layouts,key->layouts,sizeof key->layouts)&&!memcmp(active->store,key->store,sizeof key->store)
+        &&!memcmp(active->stencil_store,key->stencil_store,sizeof key->stencil_store)
         &&!memcmp(frame->views,views,key->attachments*sizeof *views);
 }
 static void graphics_pass_end(void) {
     if(!graphics_active_frame)return;
-    // 连续绘制共享遮挡查询；重置/报告边界先关闭通道，保证计数次序不变。
-    // Consecutive draws share an occlusion query; reset/report boundaries close the pass first to preserve counter order.
-    vkCmdEndQuery(command,draw_queries,graphics_active_query);post_new(5)->value=graphics_active_query;
+    // 连续绘制共享遮挡查询；仅在客体真正使用 SAMPLES_PASSED 计数器时启用查询，避免 Mali 禁用 FPK/Early-Z。
+    // Consecutive draws share an occlusion query; gate on actual guest SAMPLES_PASSED usage so Mali keeps FPK/Early-Z active.
+    if(graphics_active_query_open){
+        vkCmdEndQuery(command,draw_queries,graphics_active_query);post_new(5)->value=graphics_active_query;
+        graphics_active_query_open=0;
+    }
     vkCmdEndRenderPass(command);graphics_active_frame=NULL;
 }
 static void graphics_pass_begin(graphics_frame_entry *frame,const VkClearValue *clear_values,uint32_t clear_count) {
     if(graphics_active_frame==frame)return;graphics_pass_end();
     VkRenderPassBeginInfo info={.sType=VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,.renderPass=frame->key.pass->pass,.framebuffer=frame->frame,.renderArea={{0,0},{frame->key.width,frame->key.height}},.clearValueCount=clear_count,.pClearValues=clear_values};
-    if(used_queries>=1024)die("Vulkan occlusion batch capacity");graphics_active_query=used_queries++;
-    // Reset only the query about to be used. Its async slot is fence-retired before reuse.
-    // 仅重置即将使用的查询；异步槽位只有在 fence 完成后才会复用。
-    vkCmdResetQueryPool(command,draw_queries,graphics_active_query,1);
+    int run_query=!lazy_occlusion_query_enabled()||samples_query_armed;
+    if(run_query){
+        if(used_queries>=1024)die("Vulkan occlusion batch capacity");graphics_active_query=used_queries++;
+        // Reset only the query about to be used. Its async slot is fence-retired before reuse.
+        vkCmdResetQueryPool(command,draw_queries,graphics_active_query,1);
+    }
     vkCmdBeginRenderPass(command,&info,VK_SUBPASS_CONTENTS_INLINE);graphics_active_frame=frame;render_passes++;
-    vkCmdBeginQuery(command,draw_queries,graphics_active_query,gpu_features.occlusionQueryPrecise?VK_QUERY_CONTROL_PRECISE_BIT:0);
+    if(run_query){
+        vkCmdBeginQuery(command,draw_queries,graphics_active_query,gpu_features.occlusionQueryPrecise?VK_QUERY_CONTROL_PRECISE_BIT:0);
+        graphics_active_query_open=1;
+    }
+}
+static void graphics_cache_forget_image_deferred(image_entry *image) {
+    if(graphics_image_is_attachment(image))graphics_pass_end();
+    for(unsigned bucket=0;bucket<1024;bucket++){
+        graphics_frame_entry **link=&graphics_frames[bucket];
+        while(*link){graphics_frame_entry *entry=*link;int contains=0;
+            for(unsigned i=0;i<entry->key.pass->key.attachments;i++)contains|=entry->images[i]==image;
+            if(contains){*link=entry->next;if(recording)post_new(3)->frame=entry->frame;else vkDestroyFramebuffer(device,entry->frame,NULL);free(entry);}else link=&entry->next;
+        }
+    }
 }
 static void graphics_cache_forget_image(image_entry *image) {
     // 执行层已等待该图像的 GPU 使用结束；先销毁 framebuffer，再销毁它引用的 views。

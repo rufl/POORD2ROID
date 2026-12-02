@@ -28,7 +28,7 @@ static void counter_gpu_initialize(void) {
     VkDescriptorSetLayoutBinding bindings[2]={
         {.binding=0,.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,.descriptorCount=1,.stageFlags=VK_SHADER_STAGE_COMPUTE_BIT},
         {.binding=1,.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,.descriptorCount=1,.stageFlags=VK_SHADER_STAGE_COMPUTE_BIT}};
-    VkDescriptorSetLayoutCreateInfo set_info={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,.bindingCount=2,.pBindings=bindings};
+    VkDescriptorSetLayoutCreateInfo set_info={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,.flags=gpu_ext.push_descriptor?VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR:0,.bindingCount=2,.pBindings=bindings};
     VK_CHECK(vkCreateDescriptorSetLayout(device,&set_info,NULL,&counter_gpu_set_layout));
     VkPushConstantRange push={.stageFlags=VK_SHADER_STAGE_COMPUTE_BIT,.size=sizeof counter_gpu_parameters};
     VkPipelineLayoutCreateInfo layout_info={.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,.setLayoutCount=1,.pSetLayouts=&counter_gpu_set_layout,.pushConstantRangeCount=1,.pPushConstantRanges=&push};
@@ -50,23 +50,35 @@ static int counter_gpu_record(post_op *post) {
     if(!batch->counter_queries){VkQueryPoolCreateInfo info={.sType=VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,.queryType=VK_QUERY_TYPE_TIMESTAMP,.queryCount=ASYNC_QUERY_CAPACITY};
         VK_CHECK(vkCreateQueryPool(device,&info,NULL,&batch->counter_queries));}
     uint32_t query=batch->counter_used++;
+    uint64_t raw_stride=gpu_limits.minStorageBufferOffsetAlignment;
+    if(raw_stride<64)raw_stride=64;
+    if(!batch->counter_raw.buffer){
+        batch->counter_raw=buffer_create(raw_stride*ASYNC_QUERY_CAPACITY);
+        immutable_buffer_bytes+=batch->counter_raw.capacity;
+    }
+    uint64_t raw_offset=(uint64_t)query*raw_stride;
     // 调用方已结束通道；只重置即将使用的一项，其他 chunk 的既有结果保持有效。
     // The caller ended the pass; reset only the imminent query, preserving results used by other chunks.
     vkCmdResetQueryPool(command,batch->counter_queries,query,1);
     vkCmdWriteTimestamp(command,post->value==NVN_COUNTER_TYPE_TIMESTAMP_TOP?VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT:VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,batch->counter_queries,query);
-    post_op *raw=post_new(3);raw->source=buffer_create(8);post->output=buffer_create(16);
-    vkCmdCopyQueryPoolResults(command,batch->counter_queries,query,1,raw->source.buffer,0,8,VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WAIT_BIT);
+    post->output=buffer_create(16);
+    vkCmdCopyQueryPoolResults(command,batch->counter_queries,query,1,batch->counter_raw.buffer,raw_offset,8,VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WAIT_BIT);
     VkBufferMemoryBarrier raw_barrier={.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,.dstAccessMask=VK_ACCESS_SHADER_READ_BIT,
-        .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.buffer=raw->source.buffer,.size=8};
+        .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.buffer=batch->counter_raw.buffer,.offset=raw_offset,.size=8};
     vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,0,NULL,1,&raw_barrier,0,NULL);
-    VkDescriptorSet set=descriptor_allocate(counter_gpu_set_layout);
-    VkDescriptorBufferInfo buffers[2]={{raw->source.buffer,0,8},{post->output.buffer,0,16}};
+    VkDescriptorBufferInfo buffers[2]={{batch->counter_raw.buffer,raw_offset,8},{post->output.buffer,0,16}};
     VkWriteDescriptorSet writes[2]={
-        {.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,.dstSet=set,.dstBinding=0,.descriptorCount=1,.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,.pBufferInfo=&buffers[0]},
-        {.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,.dstSet=set,.dstBinding=1,.descriptorCount=1,.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,.pBufferInfo=&buffers[1]}};
-    vkUpdateDescriptorSets(device,2,writes,0,NULL);
+        {.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,.dstBinding=0,.descriptorCount=1,.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,.pBufferInfo=&buffers[0]},
+        {.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,.dstBinding=1,.descriptorCount=1,.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,.pBufferInfo=&buffers[1]}};
     vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,counter_gpu_pipeline);
-    vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,counter_gpu_pipeline_layout,0,1,&set,0,NULL);
+    if(gpu_ext.push_descriptor){
+        gpu_ext.cmd_push_descriptor_set(command,VK_PIPELINE_BIND_POINT_COMPUTE,counter_gpu_pipeline_layout,0,2,writes);
+    }else{
+        VkDescriptorSet set=descriptor_allocate(counter_gpu_set_layout);
+        writes[0].dstSet=writes[1].dstSet=set;
+        vkUpdateDescriptorSets(device,2,writes,0,NULL);
+        vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,counter_gpu_pipeline_layout,0,1,&set,0,NULL);
+    }
     vkCmdPushConstants(command,counter_gpu_pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof counter_gpu_parameters,counter_gpu_parameters);
     vkCmdDispatch(command,1,1,1);
     // GPU 完成之外还需明确主机读可见性；后续 GPU 消费由 forward 屏障排序。

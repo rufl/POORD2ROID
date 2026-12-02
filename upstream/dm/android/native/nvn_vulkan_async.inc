@@ -5,7 +5,7 @@
 // The ring's slot count bounds how many batches the CPU may run ahead of the GPU; when slots run out,
 // async_begin_locked blocks until the GPU retires one. Slots × per-batch draw threshold = the draw lookahead.
 #ifndef DM_VK_BATCH_SLOTS
-#define DM_VK_BATCH_SLOTS 8
+#define DM_VK_BATCH_SLOTS 4
 #endif
 
 enum {ASYNC_FREE,ASYNC_RECORDING,ASYNC_PENDING};
@@ -34,9 +34,16 @@ static uint64_t async_chunk_record_ns(void) {
     }
     return (uint64_t)value;
 }
-enum { ASYNC_BLOOM_WORDS=128, ASYNC_BLOOM_BITS=ASYNC_BLOOM_WORDS*64, ASYNC_BLOOM_MAX_SIZE=8u<<20 };
+// Coarse 64 KiB block Bloom (2048 bits = 256 B) covers up to 32 MiB ranges (including the 18.67 MiB vertex SSBO)
+// with 16x fewer iterations and 4x smaller per-batch clear than 4 KiB page Bloom.
+enum { ASYNC_BLOOM_WORDS=32, ASYNC_BLOOM_BITS=ASYNC_BLOOM_WORDS*64, ASYNC_BLOOM_SHIFT=16, ASYNC_BLOOM_MAX_SIZE=32u<<20 };
 enum {ASYNC_QUERY_CAPACITY=1024,ASYNC_TIMESTAMP_BYTES=2*ASYNC_CHUNK_CAPACITY*sizeof(uint64_t),
       ASYNC_QUERY_READBACK_BYTES=ASYNC_TIMESTAMP_BYTES+ASYNC_QUERY_CAPACITY*sizeof(uint64_t)};
+typedef struct async_copy_entry {
+    uintptr_t start,end;
+    uint64_t order;
+    post_op *post;
+} async_copy_entry;
 typedef struct async_batch {
     VkCommandBuffer command;
     VkCommandBuffer chunks[ASYNC_CHUNK_CAPACITY];
@@ -46,7 +53,10 @@ typedef struct async_batch {
     VkQueryPool queries,times,counter_queries;
     uint32_t counter_used;
     vk_buffer query_readback;
+    vk_buffer counter_raw;
     post_op *posts,*copies;
+    async_copy_entry *copy_entries;
+    uint32_t copy_entry_count,copy_entry_capacity;
     dm_pending_ranges pending_ranges;
     uint64_t guest_frame;
     screen_submit_kind screen_kind;
@@ -61,6 +71,7 @@ typedef struct async_batch {
     int status,pending_any,pending_bloom_unbounded;
     struct async_batch *next;
 } async_batch;
+static uint64_t async_total_pending_unknown;
 static async_batch async_batches[DM_VK_BATCH_SLOTS];
 static async_batch *async_first,*async_last,*async_current;
 static pthread_cond_t async_condition=PTHREAD_COND_INITIALIZER;
@@ -89,7 +100,9 @@ static void async_chunk_boundary_locked(void) {
     uint64_t now=dm_android_clock_ns(CLOCK_MONOTONIC);
     if(!now||!batch->chunk_started||now<batch->chunk_started||now-batch->chunk_started<record_ns)return;
     if(batch->times)vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,batch->times,2*batch->chunk_index+1);
+    flush_pending_host_read_barrier();
     VK_CHECK(vkEndCommandBuffer(command));
+    buffer_flush_pending();
     VkSubmitInfo submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&command};
     // 同队列最终 fence 覆盖此前各段；客体 ticket 和 WSI 信号仍只在最终提交公布。
     // The final same-queue fence covers prior chunks; guest tickets and WSI signals remain exclusive to final submission.
@@ -149,7 +162,7 @@ static inline unsigned async_page_bit2(uint64_t page) {
 static void async_bloom_mark(uint64_t bloom[ASYNC_BLOOM_WORDS],int *unbounded,uintptr_t start,uint64_t bytes) {
     if(*unbounded||!bytes)return;
     if(bytes>ASYNC_BLOOM_MAX_SIZE||bytes>UINTPTR_MAX-start){*unbounded=1;return;}
-    uint64_t first=start>>12,last=(start+bytes-1)>>12;
+    uint64_t first=start>>ASYNC_BLOOM_SHIFT,last=(start+bytes-1)>>ASYNC_BLOOM_SHIFT;
     for(uint64_t page=first;page<=last;page++){
         unsigned b1=async_page_bit1(page),b2=async_page_bit2(page);
         bloom[b1>>6]|=1ull<<(b1&63u);
@@ -158,12 +171,24 @@ static void async_bloom_mark(uint64_t bloom[ASYNC_BLOOM_WORDS],int *unbounded,ui
 }
 static int async_bloom_may_hit(const uint64_t bloom[ASYNC_BLOOM_WORDS],int unbounded,uintptr_t address,uint64_t size) {
     if(unbounded||size>ASYNC_BLOOM_MAX_SIZE)return 1;
-    uint64_t first=address>>12,last=(address+size-1)>>12;
+    uint64_t first=address>>ASYNC_BLOOM_SHIFT,last=(address+size-1)>>ASYNC_BLOOM_SHIFT;
     for(uint64_t page=first;page<=last;page++){
         unsigned b1=async_page_bit1(page),b2=async_page_bit2(page);
         if(((bloom[b1>>6]>>(b1&63u))&1u)&&((bloom[b2>>6]>>(b2&63u))&1u))return 1;
     }
     return 0;
+}
+static void async_copy_entry_push(async_batch *batch,post_op *p) {
+    if(!p||!p->destination||!p->size)return;
+    uintptr_t start=(uintptr_t)p->destination;
+    if(p->size>UINTPTR_MAX-start)return;
+    if(batch->copy_entry_count==batch->copy_entry_capacity){
+        uint32_t next_cap=batch->copy_entry_capacity?batch->copy_entry_capacity*2:64;
+        async_copy_entry *grown=realloc(batch->copy_entries,(size_t)next_cap*sizeof *grown);
+        if(!grown)die("Vulkan async copy index allocation");
+        batch->copy_entries=grown;batch->copy_entry_capacity=next_cap;
+    }
+    batch->copy_entries[batch->copy_entry_count++]=(async_copy_entry){.start=start,.end=start+p->size,.order=p->order,.post=p};
 }
 static void post_register_range(post_op *p) {
     if(!recording||!async_current||!p||!p->order||p->range_registered)die("Vulkan pending range registration state");
@@ -187,11 +212,13 @@ static void post_register_range(post_op *p) {
                     else{if(start<batch->known_copy_low)batch->known_copy_low=start;if(end>batch->known_copy_high)batch->known_copy_high=end;}
                 }
                 async_bloom_mark(batch->known_copy_bloom,&batch->known_copy_bloom_unbounded,start,p->size);
+                async_copy_entry_push(batch,p);
             }
             batch->has_any_copy=1;batch->has_known_cpu_copy=1;
         }
         p->range_registered=1;return;}
     if(dm_pending_ranges_insert(&async_current->pending_ranges,kind,address,bytes,p->order)!=1)die("Vulkan pending range insert: %s",strerror(errno));
+    async_total_pending_unknown++;
     // 登记范围的包围盒与页过滤器：不相交时跳过每绘制树查询，不漏判任何重叠。
     // Bounding box + page filter of registered ranges: disjoint queries skip per-draw tree lookups with zero false negatives.
     {async_batch *b=async_current;
@@ -202,6 +229,7 @@ static void post_register_range(post_op *p) {
              if(!b->has_any_copy){b->copy_low=(uintptr_t)p->destination;b->copy_high=end;}
              else{if((uintptr_t)p->destination<b->copy_low)b->copy_low=(uintptr_t)p->destination;if(end>b->copy_high)b->copy_high=end;}
              async_bloom_mark(b->copy_bloom,&b->copy_bloom_unbounded,(uintptr_t)p->destination,p->size);
+             async_copy_entry_push(b,p);
          }
          b->has_any_copy=1;
      }
@@ -315,6 +343,9 @@ static int pending_batch_unknown(const async_batch *batch,uintptr_t address,uint
 
 static int async_unknown(uintptr_t address,uint64_t size) {
     if(size>UINTPTR_MAX-address)die("Vulkan asynchronous read range overflow");
+#ifndef DM_VK_REFERENCE_GATES
+    if(!async_total_pending_unknown)return 0;
+#endif
     for(const async_batch *b=async_first;b;b=b->next)
         if(pending_batch_unknown(b,address,size))return 1;
     return pending_batch_unknown(async_current,address,size);
@@ -403,8 +434,12 @@ static int pending_batch_has_unknown(const async_batch *batch) {
 }
 
 static int async_have_unknown(void) {
+#ifndef DM_VK_REFERENCE_GATES
+    return async_total_pending_unknown!=0;
+#else
     for(const async_batch *b=async_first;b;b=b->next)if(pending_batch_has_unknown(b))return 1;
     return pending_batch_has_unknown(async_current);
+#endif
 }
 
 static uint64_t async_batch_temporary_bytes(void) {
@@ -412,8 +447,28 @@ static uint64_t async_batch_temporary_bytes(void) {
     return async_current&&temporary>async_current->temporary_base?temporary-async_current->temporary_base:0;
 }
 
+static void async_invalidate_batch_readbacks(async_batch *batch) {
+    VkMappedMemoryRange ranges[256];
+    uint32_t count=0;
+    if((batch->times&&batch->chunk_timestamps)||batch->query_count){
+        if(!batch->query_readback.coherent&&batch->query_readback.memory){
+            ranges[count++]=(VkMappedMemoryRange){.sType=VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,.memory=batch->query_readback.memory,.offset=0,.size=VK_WHOLE_SIZE};
+        }
+    }
+    for(post_op *p=batch->posts;p;p=p->next){
+        const vk_buffer *out=NULL;
+        if(p->kind==0&&p->output.buffer&&!p->output.coherent&&p->output.buffer!=p->source.buffer)out=&p->output;
+        else if(p->kind==2&&p->counter_timestamp_encoded&&p->output.buffer&&!p->output.coherent)out=&p->output;
+        if(!out||!out->memory)continue;
+        if(count==256){VK_CHECK(vkInvalidateMappedMemoryRanges(device,count,ranges));count=0;}
+        ranges[count++]=(VkMappedMemoryRange){.sType=VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,.memory=out->memory,.offset=0,.size=VK_WHOLE_SIZE};
+    }
+    if(count)VK_CHECK(vkInvalidateMappedMemoryRanges(device,count,ranges));
+}
+
 static void async_publish_locked(async_batch *batch) {
     uint64_t started=dm_android_clock_ns(CLOCK_MONOTONIC);
+    async_invalidate_batch_readbacks(batch);
     if(batch->times&&batch->chunk_timestamps){
         uint64_t times[2*ASYNC_CHUNK_CAPACITY],batch_gpu_ns=0;
         memcpy(times,batch->query_readback.mapped,2*batch->chunk_timestamps*sizeof(uint64_t));
@@ -468,12 +523,17 @@ static void async_publish_locked(async_batch *batch) {
             if(p->pipeline_layout)vkDestroyPipelineLayout(device,p->pipeline_layout,NULL);
             if(p->pass)vkDestroyRenderPass(device,p->pass,NULL);
             if(p->image_view)vkDestroyImageView(device,p->image_view,NULL);
+            if(p->image)vkDestroyImage(device,p->image,NULL);
+            if(p->memory)vkFreeMemory(device,p->memory,NULL);
         }
         post_pool_put(p);
     }
-    batch->posts=batch->copies=NULL;batch->query_count=0;batch->host_sync=0;
+    batch->posts=batch->copies=NULL;batch->copy_entry_count=0;batch->query_count=0;batch->host_sync=0;
     // 先真实发布/释放，再退役该批区间；其它在途批次的根与消费者引用保持不变。
     // Publish/retire resources first, then retire only this batch's ranges; other in-flight roots and consumer references remain intact.
+    uint64_t retired_pending=batch->pending_ranges.collections[0].count+batch->pending_ranges.collections[1].count;
+    if(retired_pending>async_total_pending_unknown)async_total_pending_unknown=0;
+    else async_total_pending_unknown-=retired_pending;
     dm_pending_ranges_reset(&batch->pending_ranges);
     uint64_t elapsed=dm_android_clock_ns(CLOCK_MONOTONIC)-started;
     stability_worker_publish_ns+=elapsed;
@@ -482,6 +542,7 @@ static void async_publish_locked(async_batch *batch) {
 static void *async_completion_main(void *unused) {
     (void)unused;
     pthread_setname_np(pthread_self(),"D2R GPU done");
+    dm_android_pin_big_cores("gpu-done");
     pthread_mutex_lock(&queue_lock);
     for(;;){
         while(!async_first&&!async_stopping){int result=pthread_cond_wait(&async_condition,&queue_lock);if(result)die("Vulkan asynchronous condition %d",result);}
@@ -556,6 +617,7 @@ static unsigned async_begin_locked(void) {
             if(batch->pending_ranges.collections[0].count||batch->pending_ranges.collections[1].count||batch->pending_ranges.live_nodes)die("Vulkan pending index reused before retirement");
             batch->status=ASYNC_RECORDING;batch->has_known_cpu_copy=batch->known_copy_unbounded=batch->known_copy_bloom_unbounded=0;
             batch->has_any_copy=batch->copy_unbounded=batch->copy_bloom_unbounded=0;batch->pending_any=batch->pending_bloom_unbounded=0;
+            batch->copy_entry_count=0;
             batch->known_copy_low=batch->known_copy_high=batch->copy_low=batch->copy_high=batch->pending_low=batch->pending_high=0;
             memset(batch->known_copy_bloom,0,sizeof batch->known_copy_bloom);
             memset(batch->copy_bloom,0,sizeof batch->copy_bloom);
@@ -594,6 +656,7 @@ static uint64_t async_commit_locked(void) {
     if(unknown!=batch->pending_ranges.collections[0].count||host!=batch->pending_ranges.collections[1].count)die("Vulkan pending index registration count audit");
 #endif
     VK_CHECK(vkResetFences(device,1,&batch->fence));
+    buffer_flush_pending();
     VkSubmitInfo submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&batch->command};
     VkPipelineStageFlags present_stage = screen_submission == SCREEN_SUBMIT_SHARPEN
         ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -631,6 +694,8 @@ static void async_shutdown(void) {
         if(batch->counter_queries)vkDestroyQueryPool(device,batch->counter_queries,NULL);
         vkDestroyQueryPool(device,batch->queries,NULL);vkDestroyFence(device,batch->fence,NULL);vkFreeCommandBuffers(device,commands,batch->chunk_count,batch->chunks);
         immutable_buffer_bytes-=batch->query_readback.capacity;buffer_destroy(&batch->query_readback);
+        if(batch->counter_raw.buffer){immutable_buffer_bytes-=batch->counter_raw.capacity;buffer_destroy(&batch->counter_raw);}
+        free(batch->copy_entries);batch->copy_entries=NULL;batch->copy_entry_count=batch->copy_entry_capacity=0;
         dm_pending_ranges_destroy(&batch->pending_ranges);
     }
     post_pool_destroy();

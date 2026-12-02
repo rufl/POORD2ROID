@@ -3,6 +3,8 @@
 package org.d2r.android.port;
 
 import android.app.AlertDialog;
+import android.app.GameManager;
+import android.app.GameState;
 import android.app.NativeActivity;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -11,7 +13,9 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.hardware.input.InputManager;
 import android.os.BatteryManager;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
 import android.text.Editable;
 import android.text.InputFilter;
 import android.text.TextWatcher;
@@ -52,6 +56,7 @@ public final class D2RActivity extends NativeActivity {
     private TouchControls touchControls;
     private boolean activityResumed;
     private BroadcastReceiver batteryReceiver;
+    private PowerManager.OnThermalStatusChangedListener thermalListener;
     private volatile int batteryVoltageMv = -1;
     private volatile int batteryLevel = -1;
     private volatile int batteryStatus = -1;
@@ -84,6 +89,7 @@ public final class D2RActivity extends NativeActivity {
     private static native void setOverlayEnabled(boolean enabled);
     private static native void setQualityPreset(int preset);
     private static native void setAutoBounds(int minPct, int maxPct);
+    private static native void onThermalStatus(int status);
     private static native int[] getRenderReadout();
     // 帧率目标：>0 固定帧率，<0 跟随屏幕最高刷新率。运行中可改，下一次出图生效。
     // The frame rate target: >0 a fixed rate, <0 follow the screen's maximum refresh rate. It can change at run time
@@ -760,12 +766,27 @@ public final class D2RActivity extends NativeActivity {
             applySharpenPreset();
         }
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
+        if (Build.VERSION.SDK_INT >= 24) {
+            try { getWindow().setSustainedPerformanceMode(true); } catch (Throwable ignored) { }
+        }
+        if (Build.VERSION.SDK_INT >= 29) {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                thermalListener = status -> {
+                    Log.i("D2RAndroid", "[thermal] status=" + status);
+                    try { onThermalStatus(status); } catch (UnsatisfiedLinkError ignored) { }
+                };
+                try {
+                    pm.addThermalStatusListener(thermalListener);
+                    onThermalStatus(pm.getCurrentThermalStatus());
+                } catch (Throwable ignored) { }
+            }
+        }
         debugView = new TextView(this);
         debugView.setTypeface(Typeface.MONOSPACE);
         debugView.setTextSize(12);
         debugView.setTextColor(0xffe4dcc9);
-        debugView.setBackgroundColor(0x66000000);
-        debugView.setShadowLayer(2.0f, 0.0f, 1.0f, 0xcc000000);
+        debugView.setBackgroundColor(0x88000000);
         debugView.setFocusable(false);
         debugView.setImportantForAccessibility(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         int padding = (int)(8 * getResources().getDisplayMetrics().density);
@@ -938,6 +959,18 @@ public final class D2RActivity extends NativeActivity {
         // one is stale, so bring them back in line.
         setPadMode(padMode ? 1 : 0, physicalController);
         updateTouchVisibility();
+        if (Build.VERSION.SDK_INT >= 33) {
+            Api33.setGameplayUninterruptible(this);
+        }
+    }
+
+    private static final class Api33 {
+        static void setGameplayUninterruptible(Context context) {
+            try {
+                GameManager gm = context.getSystemService(GameManager.class);
+                if (gm != null) gm.setGameState(new GameState(false, GameState.MODE_GAMEPLAY_UNINTERRUPTIBLE));
+            } catch (Throwable ignored) { }
+        }
     }
 
     @Override protected void onPause() {
@@ -1057,6 +1090,13 @@ public final class D2RActivity extends NativeActivity {
     @Override protected void onDestroy() {
         hostRunning = false;
         if (batteryReceiver != null) { unregisterReceiver(batteryReceiver); batteryReceiver = null; }
+        if (thermalListener != null && Build.VERSION.SDK_INT >= 29) {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                try { pm.removeThermalStatusListener(thermalListener); } catch (Throwable ignored) { }
+            }
+            thermalListener = null;
+        }
         InputManager inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
         if (inputManager != null) inputManager.unregisterInputDeviceListener(inputDeviceListener);
         if (touchControls != null) touchControls.destroy();

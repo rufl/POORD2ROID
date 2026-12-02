@@ -2,6 +2,37 @@
 
 Release artifacts contain the Android port and launcher only. They do not contain game data, firmware, keys, saves, or protected game content.
 
+## [v0.8.0] — 2026-12-02
+
+### Mali-G77 / ARM64 Performance Overhaul (Tiers 1–3)
+
+- **Mali GPU & TBDR (`nvn_vulkan*.inc`, `nvn_vulkan.c`):**
+  - Restored Mali AFBC eligibility by deferring `VK_IMAGE_USAGE_STORAGE_BIT` until first storage-image bind (lazy promotion with safe deferred retirement) and transitioning normal render targets, sampled textures, and transfer images to optimal Vulkan layouts (`COLOR_ATTACHMENT_OPTIMAL`, `DEPTH_STENCIL_ATTACHMENT_OPTIMAL`, `SHADER_READ_ONLY_OPTIMAL`, `TRANSFER_*`), falling back to `GENERAL` only on same-draw feedback.
+  - Gated per-pass `VK_QUERY_TYPE_OCCLUSION` behind lazy arming (`lazy_occlusion_query=1`), avoiding unconditional `SAMPLES_PASSED` stalls when counters are not queried.
+  - Added smart `OP_BARRIER` NVN flag decoding (`smart_barrier=1`) with coalesced `SHADER_WRITE -> HOST_READ` barriers, plus TBDR `LOAD_OP_DONT_CARE` (full-screen cover detection) and `STORE_OP_DONT_CARE` (command-stream lookahead dead-attachment discard).
+  - Tightened descriptor set layout `stageFlags` to the single actual shader stage and enabled optional `VK_KHR_push_descriptor`, `VK_KHR_shader_float16_int8`, `VK_KHR_16bit_storage`, `VK_KHR_8bit_storage`, `VK_EXT_extended_dynamic_state`, `VK_EXT_extended_dynamic_state2`, and `VK_EXT_vertex_input_dynamic_state` when reported by the device.
+  - Retained warmed `VkPipeline` objects in `graphics_pipelines[]` with serial Mali warm-up enabled, and replaced the linear shader lookup list with a 2048-bucket hash index.
+  - Rewrote the Vulkan sharpening pass to a branchless 3-tap `mediump` (FP16) shader with interpolated UVs, thermal bypass (`>= THERMAL_STATUS_MODERATE`), `VK_KHR_push_descriptor`, and opt-in hardware `preTransform` rotation (`pre_rotate=0` default, preserving the upright identity layout out of the box).
+- **CPU, Memory & Scheduler (`nvn_vulkan*.inc`, `hle_svc.c`, `hle_thread.c`, `nvn_dirty.c`, `performance_hint.c`, `cpu_affinity.h`, `D2RActivity.java`):**
+  - Enabled `HOST_CACHED` Vulkan host memory (`cached_host_memory=1`) with batched `vkFlushMappedMemoryRanges()` before queue submission and batched `vkInvalidateMappedMemoryRanges()` on fence completion.
+  - Split the buffer cache into an isolated small-buffer pool (`<= 64 KiB`, 16 MiB cap) and large-buffer LRU (96 MiB cap); added a compact 4 MiB UBO ring arena (`compact_ubo_arena=1`) and hardware ARMv8 CRC32C hashing (`__builtin_arm_crc32cd`).
+  - Eliminated `process_vm_readv` syscalls in snapshot/compose/UB updates via direct owned guest-heap copies under a thread-local rwlock batch lease (`dm_android_guest_heap_lease_begin/end`).
+  - Reduced default async batch slots (`DM_VK_BATCH_SLOTS`) from 8 to 4, widened pending-write Bloom filter coverage to 32 MiB (64 KiB blocks), added reverse-scanned flat copy arrays and O(1) pending-unknown counters, and replaced per-binding descriptor mutex copies with an incremental dirty-tracked recording-thread mirror and `c0`/`c2` shadows.
+  - Added lock-free O(1) 1 MiB radix lookup tables in `mtl_addr()` and `nvn_dirty.c:find()` with `max_gen` fast skips.
+  - Added dynamic `cpuinfo_max_freq` Big/Little core affinity (`cpu_affinity.h`), progressive yield backoff in `hle_thread.c`, ADPF single-TID fallback, `setSustainedPerformanceMode(true)`, API 33+ `GameManager.setGameState(MODE_GAMEPLAY_UNINTERRUPTIBLE)`, and `PowerManager` thermal status forwarding; disabled `write_trace` by default on non-diagnostic builds.
+- **Toolchain & Shader Pipeline (`host_link.py`, `generate_entry.py`, `build.py`, `build_shaders.py`):**
+  - Slimmed `dm_android_context_entry` cache-hit assembly path (removed serializing `ldar` and unused 48 B frame on hit).
+  - Built release `libdmandroid.so` with `-O3 -march=armv8.2-a+crypto+dotprod+fp16+crc -moutline-atomics -mtune=cortex-a78 -ffunction-sections -fdata-sections -flto=thin -fuse-ld=lld -Wl,-O2 -Wl,--gc-sections -Wl,-Bsymbolic-functions`, `llvm-strip --strip-unneeded`, and `android:debuggable="false"` default on `--game-run`.
+  - Added `--mali-preset` (`--precision reduced --host-subgroup-size 16 --optimize --validate`) and `--relax-fp16-list` to `build_shaders.py`.
+  - All major runtime optimizations remain A/B-toggleable via `perf.conf` or `DM_VK_*` environment variables.
+
+### Packaging & Verification
+
+- Complete `--game-run` package-only release APK retained with Java launcher/game activity, `classes.dex`, `android-ui-overlay-v110` (`normal`/`large`) touch-layout migration profiles, MaliSX2 0.6.1, PanVK JimVulkan r10, and Mesa Turnip v27.0.0-20261126.
+- APK metadata: `versionName=0.8.0-android-port`, `versionCode=800`, `android:debuggable=false`, size `37,634,604` bytes (`libdmandroid.so` stripped to `1,738,848` bytes), SHA-256 `bf24d1f7d9f9c4cfe8cbd305151bfeba0cf6e089a076424cb7a3e91670b26228`.
+- APK v3 signature verified with certificate SHA-256 `4832e0a9cbd08999c2279be1fc3c5d3ccc8c0b2b64f190e2dd4c275355689794` (same key as v0.7.8/v0.7.9/v0.7.9.1; installs over them without reimporting game data or losing saves); 16 KiB `zipalign` verified.
+- No Android device was attached for a matched A/B run; this release makes no measured FPS claim.
+
 ## [v0.7.9.1] — 2026-11-26
 
 ### Android Vulkan
@@ -134,6 +165,7 @@ Release artifacts contain the Android port and launcher only. They do not contai
 - Fix ADPF cycles being rejected solely because acquire and present run on different threads.
 - Keep the earliest acquire timestamp within a frame.
 
+[v0.8.0]: https://github.com/rufl/POORD2ROID/releases/tag/v0.8.0
 [v0.7.5]: https://github.com/rufl/POORD2ROID/releases/tag/v0.7.5
 [v0.7.9.1]: https://github.com/rufl/POORD2ROID/releases/tag/v0.7.9.1
 [v0.7.9]: https://github.com/rufl/POORD2ROID/releases/tag/v0.7.9

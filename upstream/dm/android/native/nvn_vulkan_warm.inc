@@ -154,7 +154,7 @@ static int pso_warm_one(const pso_record *record) {
     const graphics_pass_key *pass_key=&record->pass;
     if(pass_key->attachments<1||pass_key->attachments>9||pass_key->colors>8)return 0;
     if(pass_key->depth!=VK_ATTACHMENT_UNUSED&&pass_key->depth>=pass_key->attachments)return 0;
-    for(unsigned i=0;i<pass_key->attachments;i++)if(pass_key->load[i]>VK_ATTACHMENT_LOAD_OP_DONT_CARE||pass_key->stencil_load[i]>VK_ATTACHMENT_LOAD_OP_DONT_CARE)return 0;
+    for(unsigned i=0;i<pass_key->attachments;i++)if(pass_key->load[i]>VK_ATTACHMENT_LOAD_OP_DONT_CARE||pass_key->stencil_load[i]>VK_ATTACHMENT_LOAD_OP_DONT_CARE||pass_key->store[i]>VK_ATTACHMENT_STORE_OP_DONT_CARE||pass_key->stencil_store[i]>VK_ATTACHMENT_STORE_OP_DONT_CARE)return 0;
     for(unsigned i=0;i<pass_key->colors;i++)if(pass_key->color_indices[i]!=VK_ATTACHMENT_UNUSED&&pass_key->color_indices[i]>=pass_key->attachments)return 0;
     shader_entry *vs=shader_load_by_key(record->vs,0,0);if(!vs)return 0;
     shader_entry *fs;
@@ -163,24 +163,41 @@ static int pso_warm_one(const pso_record *record) {
     // 与运行期同一套 pass/layout 缓存：预热对象直接成为游戏线程首次命中的对象。
     // The same pass/layout caches as the runtime: warmed objects are exactly what the game thread hits first.
     VkAttachmentDescription attachments[9]={0};VkAttachmentReference colors[8]={0},depth={VK_ATTACHMENT_UNUSED,VK_IMAGE_LAYOUT_GENERAL};
-    for(unsigned i=0;i<pass_key->attachments;i++)attachments[i]=(VkAttachmentDescription){.format=pass_key->formats[i],.samples=VK_SAMPLE_COUNT_1_BIT,.loadOp=pass_key->load[i],.storeOp=VK_ATTACHMENT_STORE_OP_STORE,.stencilLoadOp=pass_key->stencil_load[i],.stencilStoreOp=i==pass_key->depth?VK_ATTACHMENT_STORE_OP_STORE:VK_ATTACHMENT_STORE_OP_DONT_CARE,.initialLayout=VK_IMAGE_LAYOUT_GENERAL,.finalLayout=VK_IMAGE_LAYOUT_GENERAL};
-    for(unsigned i=0;i<pass_key->colors;i++)colors[i]=(VkAttachmentReference){pass_key->color_indices[i],VK_IMAGE_LAYOUT_GENERAL};
-    if(pass_key->depth!=VK_ATTACHMENT_UNUSED)depth.attachment=pass_key->depth;
+    for(unsigned i=0;i<pass_key->attachments;i++){
+        VkImageLayout lay=(VkImageLayout)pass_key->layouts[i];
+        if(lay!=VK_IMAGE_LAYOUT_GENERAL&&lay!=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL&&lay!=VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)lay=VK_IMAGE_LAYOUT_GENERAL;
+        attachments[i]=(VkAttachmentDescription){.format=pass_key->formats[i],.samples=VK_SAMPLE_COUNT_1_BIT,.loadOp=pass_key->load[i],.storeOp=pass_key->store[i],.stencilLoadOp=pass_key->stencil_load[i],.stencilStoreOp=pass_key->stencil_store[i],.initialLayout=lay,.finalLayout=lay};
+    }
+    for(unsigned i=0;i<pass_key->colors;i++){
+        uint32_t att=pass_key->color_indices[i];
+        colors[i]=(VkAttachmentReference){att,att!=VK_ATTACHMENT_UNUSED?attachments[att].initialLayout:VK_IMAGE_LAYOUT_GENERAL};
+    }
+    if(pass_key->depth!=VK_ATTACHMENT_UNUSED){depth.attachment=pass_key->depth;depth.layout=attachments[pass_key->depth].initialLayout;}
     graphics_pass_entry *pass=graphics_pass_get(*pass_key,attachments,colors,depth,0);
     // 驱动拒绝这个通道（多半是记录里的附件格式在这个设备/驱动上不合法）：跳过这条记录，不打断整个预热。
     // The driver rejected this pass (usually an attachment format in the record that is illegal on this device/driver):
     // skip that record without interrupting the whole warm-up.
     if(!pass)return 0;
+    pipeline_key runtime_key=record->key;
+    runtime_key.vs=vs;runtime_key.fs=fs;
+    unsigned bucket=graphics_hash(&runtime_key,sizeof runtime_key)&2047;
+    for(pipeline_entry *existing=graphics_pipelines[bucket];existing;existing=existing->next)
+        if(!memcmp(&existing->key,&runtime_key,sizeof runtime_key))return 1;
     VkPipelineLayout layout=graphics_layout_get(vs,fs);
     VkPipeline pipeline=VK_NULL_HANDLE;
     uint64_t begin=dm_android_clock_ns(CLOCK_MONOTONIC);
-    VkResult result=graphics_pipeline_create(&record->key,vs,fs,pass,layout,&pipeline,0);
+    VkResult result=graphics_pipeline_create(&runtime_key,vs,fs,pass,layout,&pipeline,0);
     uint64_t wall=dm_android_clock_ns(CLOCK_MONOTONIC)-begin;
     if(result!=VK_SUCCESS)return 0;
     if(wall>50000000)LOG("[vulkan-pso-warm] slow vs=%s fs=%s wall_ms=%.1f",record->vs,record->fs,wall/1e6);
-    // 建后即毁：编译结果留在驱动管线缓存里，游戏线程首次用到时是缓存命中而不是现编。
-    // Create then destroy: the compilation stays in the driver pipeline cache, so the game's first use is a cache hit, not a compile.
-    vkDestroyPipeline(device,pipeline,NULL);
+    // Retain the warmed VkPipeline directly in graphics_pipelines[] so first-draw lookup is an instant hash hit.
+    pipeline_entry *entry=calloc(1,sizeof *entry);
+    if(entry){
+        entry->key=runtime_key;entry->pipeline=pipeline;
+        entry->next=graphics_pipelines[bucket];graphics_pipelines[bucket]=entry;
+    }else{
+        vkDestroyPipeline(device,pipeline,NULL);
+    }
     return 1;
 }
 // 仅在加载机会持 queue_lock 串行步进预热：不启后台线程，避免 Mali 并发建管线崩溃；单次受时间和条数双上限约束。
@@ -211,9 +228,8 @@ static unsigned pso_warm_step_locked(unsigned budget_ms,unsigned max_records) {
 // Called at the end of initialize(): load manifests into a serial warm queue; stays opt-in on Mali unless perf.conf sets pso_warm 1.
 static void pso_warm_start(void) {
     const char *env=getenv("DM_VK_PSO_WARM");
-    int mali=gpu_has_mali_local_z_limit();
-    int enabled=env&&*env?(strcmp(env,"0")!=0):(perf_config_int("pso_warm",mali?0:1)!=0);
-    if(!enabled){LOG("[vulkan-pso-warm] disabled (%s)",mali?"Mali opt-in: set pso_warm 1":"perf.conf pso_warm 0");return;}
+    int enabled=env&&*env?(strcmp(env,"0")!=0):(perf_config_int("pso_warm",1)!=0);
+    if(!enabled){LOG("[vulkan-pso-warm] disabled (perf.conf pso_warm 0)");return;}
     const char *setting=getenv("DM_PSO_MANIFEST");
     int explicit_path=setting&&*setting&&strcmp(setting,"off");
     if(pipeline_disk_dir<0&&!explicit_path)return;

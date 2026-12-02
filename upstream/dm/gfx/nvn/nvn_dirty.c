@@ -35,9 +35,32 @@ enum { BUSY_WAIT_MS = 2000 };
 // 跟踪区间 = 各内存池（MemoryPoolInitialize 登记）。池销毁后复用 live=0 的槽，信号处理里无锁扫描。
 // Tracked ranges = the memory pools (registered by MemoryPoolInitialize). After a pool is destroyed its live=0 slot is reused; the signal handler scans without locks.
 #define MAX_RANGE 4096   // 原为 256：内存池多于它时超出的池不跟踪，里面的贴图每次取用都当成脏的重传（暗黑实测峰值见内存读数行的「内存池」；塞尔达约 300 个，踩过）。扫描只到已用的槽数，容量大不增加开销 | was 256: with more memory pools than that the excess pools are untracked and their textures are treated as dirty and re-uploaded on every use (for Diablo's measured peak see "memory pools" in the memory readout line; Zelda has about 300 and hit this). The scan only covers slots in use, so a larger capacity costs nothing
-typedef struct { uintptr_t base, end; _Atomic uint8_t *state; _Atomic uint64_t *gen; size_t cap; _Atomic int live; uint64_t incarnation; int snapshot_disabled; } range_t;
+typedef struct { uintptr_t base, end; _Atomic uint8_t *state; _Atomic uint64_t *gen; _Atomic uint64_t max_gen; size_t cap; _Atomic int live; uint64_t incarnation; int snapshot_disabled; } range_t;
 static range_t g_r[MAX_RANGE];
 static _Atomic int g_nr;
+enum { DIRTY_RADIX_SHIFT = 20, DIRTY_RADIX_SIZE = 8192 };
+static _Atomic int g_radix[DIRTY_RADIX_SIZE];
+static void radix_index_range(int slot, uintptr_t base, uintptr_t end) {
+    uintptr_t first = base >> DIRTY_RADIX_SHIFT, last = (end - 1) >> DIRTY_RADIX_SHIFT;
+    if (last - first >= DIRTY_RADIX_SIZE) return;
+    int tag = slot + 1;
+    for (uintptr_t c = first; c <= last; c++) {
+        unsigned idx = (unsigned)(c & (DIRTY_RADIX_SIZE - 1));
+        int cur = atomic_load_explicit(&g_radix[idx], memory_order_relaxed);
+        if (cur == 0 || cur == tag) atomic_store_explicit(&g_radix[idx], tag, memory_order_release);
+        else atomic_store_explicit(&g_radix[idx], -1, memory_order_release);
+    }
+}
+static void radix_unindex_range(int slot, uintptr_t base, uintptr_t end) {
+    uintptr_t first = base >> DIRTY_RADIX_SHIFT, last = (end - 1) >> DIRTY_RADIX_SHIFT;
+    if (last - first >= DIRTY_RADIX_SIZE) return;
+    int tag = slot + 1;
+    for (uintptr_t c = first; c <= last; c++) {
+        unsigned idx = (unsigned)(c & (DIRTY_RADIX_SIZE - 1));
+        int cur = atomic_load_explicit(&g_radix[idx], memory_order_relaxed);
+        if (cur == tag) atomic_store_explicit(&g_radix[idx], 0, memory_order_release);
+    }
+}
 static uintptr_t g_pg, g_shift;
 static _Atomic uint64_t g_now = 1;
 static _Atomic uint64_t g_faults, g_preps;
@@ -70,14 +93,25 @@ static int busy_wait(range_t *r, uintptr_t p) {
     return 1;
 }
 static range_t *find(uintptr_t a) {
-    int n = atomic_load(&g_nr);
+    int tag = atomic_load_explicit(&g_radix[(a >> DIRTY_RADIX_SHIFT) & (DIRTY_RADIX_SIZE - 1)], memory_order_acquire);
+    if (tag > 0) {
+        range_t *r = &g_r[tag - 1];
+        if (atomic_load_explicit(&r->live, memory_order_acquire) && a >= r->base && a < r->end) return r;
+    }
+    int n = atomic_load_explicit(&g_nr, memory_order_acquire);
     for (int i = 0; i < n; i++) if (atomic_load_explicit(&g_r[i].live, memory_order_acquire) && a >= g_r[i].base && a < g_r[i].end) return &g_r[i];
     return NULL;
 }
+static inline void range_bump_max_gen(range_t *r, uint64_t gen) {
+    uint64_t prev = atomic_load_explicit(&r->max_gen, memory_order_relaxed);
+    while (gen > prev && !atomic_compare_exchange_weak_explicit(&r->max_gen, &prev, gen, memory_order_release, memory_order_relaxed)) {}
+}
 static void unprotect_page(range_t *r, uintptr_t p) {   // 调用方已把状态从 PROT 改成 BUSY | The caller has already changed the state from PROT to BUSY
     mp(r->base + (p << g_shift), g_pg, PROT_READ | PROT_WRITE);
-    atomic_store(&r->gen[p], atomic_fetch_add(&g_now, 1) + 1);
-    atomic_store(&r->state[p], PG_NONE);
+    uint64_t gen = atomic_fetch_add(&g_now, 1) + 1;
+    atomic_store_explicit(&r->gen[p], gen, memory_order_release);
+    range_bump_max_gen(r, gen);
+    atomic_store_explicit(&r->state[p], PG_NONE, memory_order_release);
 }
 static int on_fault(void *addr, int is_write, void *uc) {
     (void)uc;
@@ -136,10 +170,12 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
         memset((void *)state, 0, np); memset((void *)gen, 0, np * sizeof *gen);
     }
     r->base = base; r->end = end; r->state = state; r->gen = gen;
+    atomic_store_explicit(&r->max_gen, 0, memory_order_relaxed);
     if (!++g_range_incarnation) die("dirty range incarnation overflow");
     r->incarnation = g_range_incarnation; r->snapshot_disabled = 0;
-    if (slot == n) atomic_store(&g_nr, n + 1);
+    if (slot == n) atomic_store_explicit(&g_nr, n + 1, memory_order_release);
     atomic_store_explicit(&r->live, 1, memory_order_release);
+    radix_index_range(slot, base, end);
     pthread_mutex_unlock(&g_slot_mu);
 }
 // 池销毁：先把仍受保护的页还原成可写（池内存归还游戏后可能另作他用），再标失效
@@ -147,7 +183,13 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
 void nvn_dirty_remove_range(const void *mem) {
     pthread_mutex_lock(&g_slot_mu);
     range_t *r = find((uintptr_t)mem);
-    if (r) { prep_write((void *)r->base, r->end - r->base); atomic_store_explicit(&r->live, 0, memory_order_release); atomic_fetch_sub(&g_live, 1); }
+    if (r) {
+        int slot = (int)(r - g_r);
+        prep_write((void *)r->base, r->end - r->base);
+        radix_unindex_range(slot, r->base, r->end);
+        atomic_store_explicit(&r->live, 0, memory_order_release);
+        atomic_fetch_sub(&g_live, 1);
+    }
     pthread_mutex_unlock(&g_slot_mu);
 }
 int nvn_dirty_tracked(const void *addr, size_t len) {
@@ -174,10 +216,12 @@ void nvn_dirty_protect(const void *addr, size_t len) {
 uint64_t nvn_dirty_now(void) { return atomic_load(&g_now); }
 int nvn_dirty_since(const void *addr, size_t len, uint64_t stamp) {
     if (!len) return 0;
-    if (!nvn_dirty_tracked(addr, len)) return 1;   // 未跟踪时保守视为脏，宁可多传也不显示旧内容 | When untracked, conservatively treat as dirty: better to upload more than to show stale content
-    range_t *r = find((uintptr_t)addr);
-    uintptr_t a = (uintptr_t)addr, p = (a - r->base) >> g_shift, q = (a + len - 1 - r->base) >> g_shift;
-    for (uintptr_t i = p; i <= q; i++) if (atomic_load(&r->gen[i]) > stamp) return 1;   // 上传前最后一次写的代号 ≤ 戳；之后的写必 > 戳 | The generation of the last write before upload is <= the stamp; any later write must be > the stamp
+    uintptr_t a = (uintptr_t)addr;
+    range_t *r = find(a);
+    if (!r || a + len > r->end) return 1;   // 未跟踪时保守视为脏，宁可多传也不显示旧内容 | When untracked, conservatively treat as dirty: better to upload more than to show stale content
+    if (atomic_load_explicit(&r->max_gen, memory_order_acquire) <= stamp) return 0;
+    uintptr_t p = (a - r->base) >> g_shift, q = (a + len - 1 - r->base) >> g_shift;
+    for (uintptr_t i = p; i <= q; i++) if (atomic_load_explicit(&r->gen[i], memory_order_relaxed) > stamp) return 1;
     return 0;
 }
 // 新 GPU-only 谱系单独持普通元数据事务；信号路径不读取 token，也不取得它的锁。
@@ -201,7 +245,8 @@ static int snapshot_protect_run(range_t *r, uintptr_t first, uintptr_t end, nvn_
         // 回滚也解除过原 PROT 页；发布新代数使原 CPU 缓存拒绝旧戳，不能只禁新 GPU 谱系。
         // Rollback also unprotects formerly PROT pages: publish a fresh generation so old CPU caches reject their stamps, not just the new GPU lineage.
         uint64_t generation = atomic_fetch_add(&g_now, 1) + 1;
-        for (uintptr_t p = first; p < end; p++) { atomic_store(&r->gen[p], generation); atomic_store(&r->state[p], PG_NONE); }
+        for (uintptr_t p = first; p < end; p++) { atomic_store_explicit(&r->gen[p], generation, memory_order_release); atomic_store_explicit(&r->state[p], PG_NONE, memory_order_release); }
+        range_bump_max_gen(r, generation);
         return 0;
     }
     for (uintptr_t p = first; p < end; p++) atomic_store(&r->state[p], PG_PROT);
@@ -306,7 +351,8 @@ static void publish_unprotect_run(range_t *r, uintptr_t first, uintptr_t end) {
     // 解保护时先发布代数再 NONE；实际写完成后还会为整个查询发布一次完成代数。
     // Publish an unprotect generation before NONE; completion publishes another generation for the entire query after actual stores.
     uint64_t generation = atomic_fetch_add(&g_now, 1) + 1;
-    for (uintptr_t p = first; p < end; p++) { atomic_store(&r->gen[p], generation); atomic_store(&r->state[p], PG_NONE); }
+    for (uintptr_t p = first; p < end; p++) { atomic_store_explicit(&r->gen[p], generation, memory_order_release); atomic_store_explicit(&r->state[p], PG_NONE, memory_order_release); }
+    range_bump_max_gen(r, generation);
     atomic_fetch_add(&g_preps, end - first); atomic_fetch_add(&g_publish_pages, end - first);
 }
 int nvn_dirty_publish_copy(void *destination, const void *owned_readable_source, size_t size) {
@@ -336,7 +382,8 @@ int nvn_dirty_publish_copy(void *destination, const void *owned_readable_source,
     dm_guest_write_prepare(destination, size);
     memcpy(destination, owned_readable_source, size);
     uint64_t generation = atomic_fetch_add(&g_now, 1) + 1;
-    for (uintptr_t p = first; p <= last; p++) atomic_store(&r->gen[p], generation);
+    for (uintptr_t p = first; p <= last; p++) atomic_store_explicit(&r->gen[p], generation, memory_order_release);
+    range_bump_max_gen(r, generation);
     atomic_fetch_add(&g_publish_calls, 1); atomic_fetch_add(&g_publish_bytes, size); copied = 1;
 unlock:
     pthread_mutex_unlock(&g_slot_mu);

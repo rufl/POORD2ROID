@@ -1,6 +1,6 @@
 # Build on Windows with WSL
 
-The Android build uses Linux tools. On Windows, build inside WSL2 (Ubuntu or another supported Linux distribution) rather than using the obsolete native-Windows wrapper described in earlier revisions. Current release: [v0.7.5](https://github.com/rufl/POORD2ROID/releases/tag/v0.7.5) · [Changelog](../CHANGELOG.md) · Driver matrix: [`ANDROID_GPU_DRIVER.md`](ANDROID_GPU_DRIVER.md) · [`ANDROID_GPU_DRIVER.pt-BR.md`](ANDROID_GPU_DRIVER.pt-BR.md).
+The Android build uses Linux tools. On Windows, build inside WSL2 (Ubuntu or another supported Linux distribution) rather than using the obsolete native-Windows wrapper described in earlier revisions. Current release: [v0.8.0](https://github.com/rufl/POORD2ROID/releases/tag/v0.8.0) · [Changelog](../CHANGELOG.md) · Driver matrix: [`ANDROID_GPU_DRIVER.md`](ANDROID_GPU_DRIVER.md) · [`ANDROID_GPU_DRIVER.pt-BR.md`](ANDROID_GPU_DRIVER.pt-BR.md).
 
 ## Prerequisites
 
@@ -17,7 +17,7 @@ The Android build script is `upstream/dm/android/tools/build.py`. A complete pac
 
 Build output is under `upstream/dm/android/build/`. The signing key determines whether Android accepts an APK as an in-place update: use the same signing identity as the installed app or uninstall the old app first (uninstalling can remove app-private data, so back it up).
 
-The current release APK reports `versionName=0.7.5-android-port` and `versionCode=705`; SHA-256 is `2ef8b49537a43766877f0924d62d6cf247146b0d2c5f7c59373890a265423238`. Build with `--game-run --version v0.7.5` to reproduce that manifest identity. Compilation and v3 signing verification passed; final device visual validation remains outstanding.
+The current release APK reports `versionName=0.8.0-android-port` and `versionCode=800` (`android:debuggable=false`), size `37,634,604` bytes; SHA-256 is `bf24d1f7d9f9c4cfe8cbd305151bfeba0cf6e089a076424cb7a3e91670b26228`. Build with `DM_ARCH_ARMV82=1 python3 upstream/dm/android/tools/build.py --game-run --version v0.8.0` to reproduce that release manifest and ARMv8.2+ThinLTO build (and `build_shaders.py --mali-preset` for Mali-G77 reduced-precision subgroup-16 shaders). Compilation, 16 KiB zipalign, and v3 signing verification passed; final device A/B validation remains outstanding.
 
 ## Device diagnostics
 

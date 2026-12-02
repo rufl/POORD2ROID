@@ -106,6 +106,7 @@ static void sharpen_prepare(void) {
     };
     VkDescriptorSetLayoutCreateInfo set_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .flags = gpu_ext.push_descriptor ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR : 0,
         .bindingCount = 1,
         .pBindings = &binding
     };
@@ -113,22 +114,28 @@ static void sharpen_prepare(void) {
     if (result != VK_SUCCESS) goto failed;
     
     // The selected batch slot is recycled only after its fence completes.
-    VkDescriptorPoolSize pool_size = {
-        .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-        .descriptorCount = DM_VK_BATCH_SLOTS
-    };
-    VkDescriptorPoolCreateInfo pool_info = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = DM_VK_BATCH_SLOTS,
-        .poolSizeCount = 1,
-        .pPoolSizes = &pool_size
-    };
-    result = vkCreateDescriptorPool(device, &pool_info, NULL, &sharpen_desc_pool);
-    if (result != VK_SUCCESS) goto failed;
+    if (!gpu_ext.push_descriptor) {
+        VkDescriptorPoolSize pool_size = {
+            .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = DM_VK_BATCH_SLOTS
+        };
+        VkDescriptorPoolCreateInfo pool_info = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .maxSets = DM_VK_BATCH_SLOTS,
+            .poolSizeCount = 1,
+            .pPoolSizes = &pool_size
+        };
+        result = vkCreateDescriptorPool(device, &pool_info, NULL, &sharpen_desc_pool);
+        if (result != VK_SUCCESS) goto failed;
+    }
     
     // Pipeline layout with push constants
     VkPushConstantRange push = {
+#ifdef DM_VK_SHARPEN_PREROTATE_SPV
+        .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+#else
         .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+#endif
         .size = sizeof(struct sharpen_push)
     };
     VkPipelineLayoutCreateInfo layout_info = {
@@ -294,16 +301,18 @@ static void sharpen_prepare(void) {
     vkDestroyShaderModule(device, vert_module, NULL);
     vkDestroyShaderModule(device, frag_module, NULL);
     if (result != VK_SUCCESS) goto failed;
-    VkDescriptorSetLayout layouts[DM_VK_BATCH_SLOTS];
-    for (unsigned i = 0; i < DM_VK_BATCH_SLOTS; ++i) layouts[i] = sharpen_set_layout;
-    VkDescriptorSetAllocateInfo descriptor_info = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-        .descriptorPool = sharpen_desc_pool,
-        .descriptorSetCount = DM_VK_BATCH_SLOTS,
-        .pSetLayouts = layouts
-    };
-    result = vkAllocateDescriptorSets(device, &descriptor_info, sharpen_desc_sets);
-    if (result != VK_SUCCESS) goto failed;
+    if (!gpu_ext.push_descriptor) {
+        VkDescriptorSetLayout layouts[DM_VK_BATCH_SLOTS];
+        for (unsigned i = 0; i < DM_VK_BATCH_SLOTS; ++i) layouts[i] = sharpen_set_layout;
+        VkDescriptorSetAllocateInfo descriptor_info = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = sharpen_desc_pool,
+            .descriptorSetCount = DM_VK_BATCH_SLOTS,
+            .pSetLayouts = layouts
+        };
+        result = vkAllocateDescriptorSets(device, &descriptor_info, sharpen_desc_sets);
+        if (result != VK_SUCCESS) goto failed;
+    }
     if (!sharpen_swapchain_prepare()) {
         result = VK_ERROR_INITIALIZATION_FAILED;
         goto failed;
@@ -380,14 +389,21 @@ static int sharpen_draw(image_entry *src_image, uint32_t dst_index, int has_bars
     float strength, threshold;
     int radius;
     dm_sharpen_get(&strength, &radius, &threshold);
-    if (strength <= 0.0f || !screen_color_attachment || sharpen_adaptive_bypass()) return 0;
+    int thermal_or_overload = sharpen_adaptive_bypass() || dm_android_thermal_bypass_sharpen();
+    if (thermal_or_overload) strength = 0.0f;
+#ifdef DM_VK_SHARPEN_PREROTATE_SPV
+    // When pre-rotation is active, always present through this fullscreen-triangle pass
+    // (strength == 0 runs a fast 1-tap passthrough) so HWC scans out directly without SurfaceFlinger GPU rotation.
+    if (!screen_color_attachment || (strength <= 0.0f && screen_rotation_code == 0)) return 0;
+#else
+    if (strength <= 0.0f || !screen_color_attachment) return 0;
+#endif
     sharpen_prepare();
     if (sharpen_ready != 1) return 0;
 
     VkImageSubresourceRange source_range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     VkImageView src_view = image_view_get(src_image, VK_IMAGE_VIEW_TYPE_2D, source_range);
     image_access(src_image, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-    VkDescriptorSet descriptor = sharpen_desc_sets[batch_resource_selected];
     VkDescriptorImageInfo src_image_info = {
         .sampler = sharpen_sampler,
         .imageView = src_view,
@@ -395,13 +411,17 @@ static int sharpen_draw(image_entry *src_image, uint32_t dst_index, int has_bars
     };
     VkWriteDescriptorSet write = {
         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-        .dstSet = descriptor,
         .dstBinding = 0,
         .descriptorCount = 1,
         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         .pImageInfo = &src_image_info
     };
-    vkUpdateDescriptorSets(device, 1, &write, 0, NULL);
+    VkDescriptorSet descriptor = VK_NULL_HANDLE;
+    if (!gpu_ext.push_descriptor) {
+        descriptor = sharpen_desc_sets[batch_resource_selected];
+        write.dstSet = descriptor;
+        vkUpdateDescriptorSets(device, 1, &write, 0, NULL);
+    }
     const VkClearValue black = {.color.float32 = {0, 0, 0, 1}};
     VkRenderPassBeginInfo rp_begin = {
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
@@ -416,26 +436,54 @@ static int sharpen_draw(image_entry *src_image, uint32_t dst_index, int has_bars
     // Bind pipeline
     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, sharpen_pipeline);
     
-    // Set viewport and scissor to destination rect
+    // Map logical landscape destination rect into physical swapchain coordinates when pre-rotated.
+    int vx = dx, vy = dy, vw = dw, vh = dh;
+    if (screen_rotation_code == 1) {
+        vx = (int)screen_logical_extent.height - (dy + dh); vy = dx; vw = dh; vh = dw;
+    } else if (screen_rotation_code == 2) {
+        vx = (int)screen_logical_extent.width - (dx + dw); vy = (int)screen_logical_extent.height - (dy + dh);
+    } else if (screen_rotation_code == 3) {
+        vx = dy; vy = (int)screen_logical_extent.width - (dx + dw); vw = dh; vh = dw;
+    }
     VkViewport viewport = {
-        .x = (float)dx,
-        .y = (float)dy,
-        .width = (float)dw,
-        .height = (float)dh,
+        .x = (float)vx,
+        .y = (float)vy,
+        .width = (float)vw,
+        .height = (float)vh,
         .minDepth = 0.0f,
         .maxDepth = 1.0f
     };
     VkRect2D scissor = {
-        .offset = {dx, dy},
-        .extent = {dw, dh}
+        .offset = {vx, vy},
+        .extent = {(uint32_t)vw, (uint32_t)vh}
     };
     vkCmdSetViewport(command, 0, 1, &viewport);
     vkCmdSetScissor(command, 0, 1, &scissor);
     
-    // Bind descriptor set
-    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, sharpen_pipeline_layout, 0, 1, &descriptor, 0, NULL);
+    // Bind or push descriptor
+    if (gpu_ext.push_descriptor) {
+        gpu_ext.cmd_push_descriptor_set(command, VK_PIPELINE_BIND_POINT_GRAPHICS, sharpen_pipeline_layout, 0, 1, &write);
+    } else {
+        vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, sharpen_pipeline_layout, 0, 1, &descriptor, 0, NULL);
+    }
     
     // Push constants
+#ifdef DM_VK_SHARPEN_PREROTATE_SPV
+    float inv_w = src_image->texture.d.width ? 1.0f / (float)src_image->texture.d.width : 0.0f;
+    float inv_h = src_image->texture.d.height ? 1.0f / (float)src_image->texture.d.height : 0.0f;
+    int r = radius < 1 ? 1 : (radius > 3 ? 3 : radius);
+    float dir_x = (r == 2 ? -1.0f : 0.0f) * inv_w;
+    float dir_y = (r == 3 ? 2.0f : 1.0f) * inv_h;
+    struct sharpen_push push = {
+        .strength = strength,
+        .radius = screen_rotation_code,
+        .threshold = threshold,
+        ._pad = 0.0f,
+        .src_rect = {(float)sx * inv_w, (float)sy * inv_h, (float)sw * inv_w, (float)sh * inv_h},
+        .dst_rect = {dir_x, dir_y, inv_w, inv_h}
+    };
+    vkCmdPushConstants(command, sharpen_pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
+#else
     struct sharpen_push push = {
         .strength = strength,
         .radius = radius,
@@ -445,6 +493,7 @@ static int sharpen_draw(image_entry *src_image, uint32_t dst_index, int has_bars
         .dst_rect = {(float)dx, (float)dy, (float)dw, (float)dh}
     };
     vkCmdPushConstants(command, sharpen_pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
+#endif
     
     // Draw fullscreen triangle (3 vertices)
     vkCmdDraw(command, 3, 1, 0, 0);

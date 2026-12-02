@@ -1,6 +1,6 @@
 # POORD2ROID — Diablo II: Resurrected no Android na Mali-G77 MC9 / Xiaomi 11T
 
-- [English version](README.en.md) · [Versão mais recente v0.7.8](https://github.com/rufl/POORD2ROID/releases/tag/v0.7.8) · [Changelog](CHANGELOG.md) · [Matriz completa de drivers](docs/ANDROID_GPU_DRIVER.pt-BR.md) · [Código-fonte](https://github.com/rufl/POORD2ROID) · [Licenças e créditos](THIRD-PARTY-NOTICES.md)
+- [English version](README.en.md) · [Versão mais recente v0.8.0](https://github.com/rufl/POORD2ROID/releases/tag/v0.8.0) · [Changelog](CHANGELOG.md) · [Matriz completa de drivers](docs/ANDROID_GPU_DRIVER.pt-BR.md) · [Código-fonte](https://github.com/rufl/POORD2ROID) · [Licenças e créditos](THIRD-PARTY-NOTICES.md)
 
 Port Android experimental para executar a versão de NS de **Diablo II: Resurrected** em dispositivos Android compatíveis. O projeto usa código ARM64 do jogo e implementa uma camada NVN→Vulkan; não é um emulador convencional.
 
@@ -16,12 +16,12 @@ O APK contém o launcher e o port, não os dados do jogo. Use o fluxo de importa
 
 ## Instalação e uso
 
-1. Obtenha o APK atual na [v0.7.8](https://github.com/rufl/POORD2ROID/releases/tag/v0.7.8), consulte todas as [Releases](https://github.com/rufl/POORD2ROID/releases) ou construa-o conforme [`docs/BUILD_ON_WINDOWS.md`](docs/BUILD_ON_WINDOWS.md). Instale apenas um APK cuja origem e assinatura você confie.
+1. Obtenha o APK atual na [v0.8.0](https://github.com/rufl/POORD2ROID/releases/tag/v0.8.0), consulte todas as [Releases](https://github.com/rufl/POORD2ROID/releases) ou construa-o conforme [`docs/BUILD_ON_WINDOWS.md`](docs/BUILD_ON_WINDOWS.md). Instale apenas um APK cuja origem e assinatura você confie.
 2. Abra o launcher e importe o pacote de dados preparado a partir dos seus próprios arquivos do jogo.
 3. Escolha **System Vulkan** primeiro. Teste drivers alternativos individualmente apenas se forem listados para o dispositivo.
 4. Inicie o jogo. Para problemas, consulte os logs descritos no guia de build e abra uma issue com modelo do aparelho, Android, GPU, driver selecionado e logs relevantes — nunca inclua chaves ou arquivos do jogo.
 
-Versões após a v0.7.6 corrigem a seleção da orientação da superfície Android: `preTransform` agora usa `currentTransform` para alinhar o framebuffer nativo ao overlay de toque e manter o cursor visível nas telas e nos menus, com `identity` apenas como fallback quando `currentTransform` não é suportado. A v0.7.8 também adiciona o ajuste de nitidez no menu, com persistência e fallback linear quando o passe Vulkan não estiver disponível. O APK package-only completo, launcher/atividade Java, `classes.dex`, perfis normal/large de touch-layout e ajustes nativos recentes foram mantidos. Não havia dispositivo Android conectado para confirmação visual final; versão, tamanho e SHA-256 estão no [changelog](CHANGELOG.md).
+A v0.8.0 traz o pacote completo de otimizações nativas para Mali-G77 / ARM64 (restauração de AFBC com `STORAGE_BIT` sob demanda e layouts ótimos, memória Vulkan `HOST_CACHED` com flush/invalidate em lote, pool separado de buffers pequenos/grandes, arena compacta de UBO, hash CRC32C em hardware, eliminação de `process_vm_readv`, barreiras inteligentes e `LOAD/STORE_OP_DONT_CARE` TBDR, espelho lock-free de descritores, afinidade Big/Little + GameManager/térmica, nitidez 3-tap em FP16, estado dinâmico estendido, pré-aquecimento retido de PSO e build release ARMv8.2 + ThinLTO não-debuggable), mantendo a mesma assinatura da v0.7.8/v0.7.9.1 para atualização direta sem reimportar o pacote do jogo. Não havia dispositivo Android conectado para benchmark A/B; versão, tamanho e SHA-256 estão no [changelog](CHANGELOG.md).
 
 O launcher oferece controles táteis e suporte a controles Android/HID. O GameSir G8+ não foi validado especificamente; seu funcionamento depende de como o Android o apresenta como controle compatível.
 

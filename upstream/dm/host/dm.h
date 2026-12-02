@@ -77,6 +77,11 @@ void dm_3d_scale_resumed(void);       // 前端：刚回前台。回来头几秒
 void dm_3d_scale_set_preset(int preset);   // 游戏内菜单的「画质」档位：-1 自动、0 高质量、1 平衡 0.85、2 性能 0.70、3 超性能 0.50；固定档位期间动态控制器不插手 | In-game quality presets: -1 auto, 0 high, 1 balanced 0.85, 2 performance 0.70, 3 ultra performance 0.50; dynamic scaling is paused while pinned
 void dm_3d_scale_set_auto_bounds(int min_pct, int max_pct);
 void dm_3d_render_dims(uint32_t *w3d, uint32_t *h3d, uint32_t *wout, uint32_t *hout);
+// 可控锐化（CAS-like）：0=关，0.05–1.0 强度；半径 1–3；阈值 0–0.1（避免文本/UI 锐化伪影）
+// Controllable sharpening (CAS-like): 0=off, 0.05–1.0 strength; radius 1–3; threshold 0–0.1 (avoid text/UI ringing)
+void dm_sharpen_set(float strength, int radius, float threshold);
+void dm_sharpen_get(float *strength, int *radius, float *threshold);
+int dm_sharpen_enabled(void);
 void dm_present_hz_set(int hz);   // 前端可改的出图节拍（帧率目标）：>0 固定帧率，<0 跟随屏幕最高刷新率；运行中可改，下一次出图生效 | The present rate the front end can set: >0 a fixed rate, <0 follow the screen's maximum refresh rate; it can change at run time and takes effect on the next present
 void dm_backtrace(uint64_t fp);
 void crash_watch_progress(uint32_t tick, const char *stage);

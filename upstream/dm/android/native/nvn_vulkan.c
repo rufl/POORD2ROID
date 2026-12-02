@@ -15,6 +15,7 @@
 #include "debug_stats.h"
 #include "performance_hint.h"
 #include "pending_ranges.h"
+#include "cpu_affinity.h"
 #ifdef __ANDROID__
 #define VK_USE_PLATFORM_ANDROID_KHR
 #include <android/native_window.h>
@@ -34,20 +35,28 @@ __attribute__((weak)) int dm_uiscreen_ingame(void);
 __attribute__((weak)) int dm_screen_real(int *width,int *height);
 __attribute__((weak)) void dm_uiscreen_surface_size(int width, int height);
 __attribute__((weak)) void dm_uiscreen_presented_size(int width, int height);
-#define VK_CHECK(expr) do { VkResult result_ = (expr); if (result_ != VK_SUCCESS) die("Vulkan %s failed: %d", #expr, result_); } while (0)
+#ifndef LIKELY
+#define LIKELY(x) __builtin_expect(!!(x), 1)
+#define UNLIKELY(x) __builtin_expect(!!(x), 0)
+#endif
+#define VK_CHECK(expr) do { VkResult result_ = (expr); if (UNLIKELY(result_ != VK_SUCCESS)) die("Vulkan %s failed: %d", #expr, result_); } while (0)
 typedef struct buffer_owner {
     _Atomic unsigned references;
     uint64_t activation;
+    uint64_t flush_seq;
+    int coherent;
     VkBuffer cached_buffer;
     VkDeviceMemory cached_memory;
     void *cached_mapped;
     uint64_t cached_capacity;
     struct buffer_owner *bucket_prev, *bucket_next, *lru_prev, *lru_next;
 } buffer_owner;
-typedef struct { VkBuffer buffer; VkDeviceMemory memory; void *mapped; uint64_t size, capacity; buffer_owner *owner; } vk_buffer;
-enum { BUFFER_CACHE_MIN_SHIFT = 12, BUFFER_CACHE_MAX_SHIFT = 24, BUFFER_CACHE_BUCKETS = 13 };
+typedef struct { VkBuffer buffer; VkDeviceMemory memory; void *mapped; uint64_t size, capacity; int coherent; buffer_owner *owner; } vk_buffer;
+enum { BUFFER_CACHE_MIN_SHIFT = 12, BUFFER_CACHE_MAX_SHIFT = 24, BUFFER_CACHE_BUCKETS = 13, BUFFER_CACHE_SMALL_MAX_SHIFT = 16 };
 static buffer_owner *buffer_cache_buckets[BUFFER_CACHE_BUCKETS];
 static buffer_owner *buffer_lru_head, *buffer_lru_tail;
+static buffer_owner *buffer_small_lru_head, *buffer_small_lru_tail;
+static uint64_t buffer_small_cache_bytes;
 static pthread_mutex_t buffer_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t buffer_cache_bytes, buffer_allocations, buffer_reuses, snapshot_bytes, active_buffer_bytes, buffer_activation;
 // 只读探针：新建一个缓冲（vkCreateBuffer + 分配显存 + 绑定 + 映射）累计花掉的墙钟与线程 CPU。
@@ -73,6 +82,7 @@ typedef struct image_entry image_entry;
 static void graphics_pass_end(void);
 static int graphics_image_is_attachment(const image_entry *image);
 static void graphics_cache_forget_image(image_entry *image);
+static void graphics_cache_forget_image_deferred(image_entry *image);
 static void image_flush_all_pending_clears(void);
 static void dependencies_prepare_range(uintptr_t address,uint64_t size);
 static void dependencies_prepare_texture(const tex_t *texture);
@@ -91,7 +101,12 @@ extern void dm_android_window_frame_period(double period);
 // 独立 GPU 夹具没有 HLE heap；未解析时保持原安全读取，真实游戏须链接并记录实际命中。
 // Standalone GPU fixtures have no HLE heap; unresolved symbols retain safe reads, while games must link and report real hits.
 extern int dm_android_guest_heap_copy_owned(uintptr_t address,void *destination,size_t size);
+extern int dm_android_guest_heap_lease_begin(void);
+extern void dm_android_guest_heap_lease_end(void);
 #pragma weak dm_android_guest_heap_copy_owned
+#pragma weak dm_android_guest_heap_lease_begin
+#pragma weak dm_android_guest_heap_lease_end
+static void uniform_flush_dirty_chunks(void);
 // 独立 GPU 夹具可不链接真实脏页模块；日志明确 API 是否存在。
 // Standalone GPU fixtures may omit the real dirty tracker; logs explicitly report API availability.
 #pragma weak nvn_dirty_diagnose_write_marks
@@ -120,6 +135,8 @@ typedef struct post_op {
     VkPipelineLayout pipeline_layout; VkDescriptorPool descriptors;
     VkImageView image_view;
     VkBufferView buffer_view;
+    VkImage image;
+    VkDeviceMemory memory;
     VkPipelineStageFlags gpu_stage;VkAccessFlags gpu_access,gpu_synchronized[32];
     struct post_op *next,*copy_next;
 } post_op;
@@ -169,9 +186,54 @@ static VkPhysicalDeviceMemoryProperties memory_properties;
 static VkPhysicalDeviceFeatures gpu_features;
 static VkPhysicalDeviceLimits gpu_limits;
 static uint32_t gpu_subgroup_size;
+// Optional Vulkan performance extensions probed at device creation.
+typedef struct gpu_ext_caps {
+    int float16_int8;
+    int storage_16bit;
+    int storage_8bit;
+    int push_descriptor;
+    uint32_t max_push_descriptors;
+    int extended_dynamic_state;
+    int extended_dynamic_state2;
+    int vertex_input_dynamic_state;
+    int lazy_memory_type;
+    int cached_memory_type;
+    int coherent_memory_type;
+    PFN_vkCmdPushDescriptorSetKHR cmd_push_descriptor_set;
+    PFN_vkCmdSetCullModeEXT cmd_set_cull_mode;
+    PFN_vkCmdSetFrontFaceEXT cmd_set_front_face;
+    PFN_vkCmdSetPrimitiveTopologyEXT cmd_set_primitive_topology;
+    PFN_vkCmdSetDepthTestEnableEXT cmd_set_depth_test_enable;
+    PFN_vkCmdSetDepthWriteEnableEXT cmd_set_depth_write_enable;
+    PFN_vkCmdSetDepthCompareOpEXT cmd_set_depth_compare_op;
+    PFN_vkCmdSetStencilTestEnableEXT cmd_set_stencil_test_enable;
+    PFN_vkCmdSetStencilOpEXT cmd_set_stencil_op;
+    PFN_vkCmdSetDepthBiasEnableEXT cmd_set_depth_bias_enable;
+    PFN_vkCmdSetVertexInputEXT cmd_set_vertex_input;
+} gpu_ext_caps;
+static gpu_ext_caps gpu_ext = { .lazy_memory_type = -1, .cached_memory_type = -1, .coherent_memory_type = -1 };
+static int perf_config_int(const char *key,int fallback);
+static int samples_query_armed;
+static uint64_t samples_query_armed_frame;
+static int lazy_occlusion_query_enabled(void) {
+    static int value = -1;
+    if (UNLIKELY(value < 0)) {
+        const char *env = getenv("DM_VK_LAZY_OCCLUSION_QUERY");
+        value = env && *env ? (strcmp(env, "0") != 0) : (perf_config_int("lazy_occlusion_query", 1) != 0);
+        LOG("[vulkan] lazy_occlusion_query=%d", value);
+    }
+    return value;
+}
+static int device_has_extension_name(const VkExtensionProperties *exts, uint32_t count, const char *name) {
+    for (uint32_t i = 0; i < count; ++i) if (!strcmp(exts[i].extensionName, name)) return 1;
+    return 0;
+}
 static VkSurfaceKHR surface;
 static VkSwapchainKHR swapchain;
 static VkExtent2D screen_extent;
+static VkExtent2D screen_logical_extent;
+static VkSurfaceTransformFlagBitsKHR screen_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+static int screen_rotation_code; // 0=0deg, 1=90deg, 2=180deg, 3=270deg
 static VkFormat screen_format;
 static int screen_color_attachment;
 static VkImage screen_black_image;
@@ -214,13 +276,76 @@ typedef struct { int valid; uint64_t frame; uint64_t ns; } gpu_frame_entry;
 static present_time_entry present_time_ring[16];
 static gpu_frame_entry gpu_frame_ring[16];
 static int recording;
+static int dirty_shader_writes;
+static int pending_host_read_barrier;
+static uint8_t c0_shadow[6][0x610];
+static uint8_t c2_shadow[6][0x968];
+static const uint64_t *tbdr_sub_handles;
+static int tbdr_sub_handle_count;
+static int tbdr_sub_handle_index;
+static const uint8_t *tbdr_exec_next;
+static int tbdr_exec_depth;
+static int smart_barrier_enabled(void) {
+    static int value = -1;
+    if (UNLIKELY(value < 0)) {
+        const char *env = getenv("DM_VK_SMART_BARRIER");
+        value = env && *env ? (strcmp(env, "0") != 0) : (perf_config_int("smart_barrier", 1) != 0);
+        LOG("[vulkan] smart_barrier=%d", value);
+    }
+    return value;
+}
+static int tbdr_load_dont_care_enabled(void) {
+#ifdef DM_VK_REFERENCE_GATES
+    return 0;
+#else
+    static int value = -1;
+    if (UNLIKELY(value < 0)) {
+        const char *env = getenv("DM_VK_TBDR_LOAD_DONT_CARE");
+        value = env && *env ? (strcmp(env, "0") != 0) : (perf_config_int("tbdr_load_dont_care", 1) != 0);
+        LOG("[vulkan-tbdr] load_dont_care=%d", value);
+    }
+    return value;
+#endif
+}
+static int tbdr_store_dont_care_enabled(void) {
+#ifdef DM_VK_REFERENCE_GATES
+    return 0;
+#else
+    static int value = -1;
+    if (UNLIKELY(value < 0)) {
+        const char *env = getenv("DM_VK_TBDR_STORE_DONT_CARE");
+        value = env && *env ? (strcmp(env, "0") != 0) : (perf_config_int("tbdr_store_dont_care", 1) != 0);
+        LOG("[vulkan-tbdr] store_dont_care=%d", value);
+    }
+    return value;
+#endif
+}
+static void flush_pending_host_read_barrier(void) {
+    if (!pending_host_read_barrier) return;
+    pending_host_read_barrier = 0;
+    VkMemoryBarrier writes = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_HOST_READ_BIT
+    };
+    vkCmdPipelineBarrier(command,
+        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &writes, 0, NULL, 0, NULL);
+}
+static _Atomic int thermal_status_level;
+void dm_android_set_thermal_status(int status) {
+    atomic_store_explicit(&thermal_status_level, status, memory_order_relaxed);
+    dm_android_set_thermal_moderate(status >= 3); // THERMAL_STATUS_MODERATE = 2, SEVERE = 3
+}
+static int dm_android_thermal_bypass_sharpen(void) {
+    return atomic_load_explicit(&thermal_status_level, memory_order_relaxed) >= 2;
+}
 // 宿主写回客体轨迹的前向声明：initialize（注册崩溃回调）与后段的 async/tex include 都在定义之前用它们。
 // Forward declarations for the host->guest write history: initialize (registers the crash hook) and the later
 // async/tex includes all use them before their definition further down.
 static void write_trace_dump(void);
 static int write_trace_enabled(void);
 static void write_trace_add(uintptr_t address,uint64_t size,int kind);
-static int perf_config_int(const char *key,int fallback);
 static void bc_gpu_prepare(void);
 static struct {
     p_set_rt rt; const prog_t *program;
@@ -278,22 +403,43 @@ static void screen_create_swapchain(struct ANativeWindow *window) {
     if (!(cap.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) die("Vulkan surface has no transfer destination support");
     uint32_t nf; VK_CHECK(vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface, &nf, NULL)); VkSurfaceFormatKHR *formats = calloc(nf, sizeof *formats); if (!formats) die("Vulkan surface format allocation"); VK_CHECK(vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface, &nf, formats));
     VkSurfaceFormatKHR format = formats[0]; for (unsigned i = 0; i < nf; ++i) if (formats[i].format == VK_FORMAT_R8G8B8A8_UNORM || formats[i].format == VK_FORMAT_B8G8R8A8_UNORM) { format = formats[i]; break; } screen_format=format.format;free(formats);
-    screen_extent = cap.currentExtent;
+    screen_logical_extent = cap.currentExtent;
 #ifdef __ANDROID__
-    if (screen_extent.width == UINT32_MAX && window) screen_extent = (VkExtent2D){ANativeWindow_getWidth(window), ANativeWindow_getHeight(window)};
+    if (screen_logical_extent.width == UINT32_MAX && window) screen_logical_extent = (VkExtent2D){ANativeWindow_getWidth(window), ANativeWindow_getHeight(window)};
 #endif
-    if (dm_uiscreen_surface_size) dm_uiscreen_surface_size((int)screen_extent.width, (int)screen_extent.height);
+    screen_extent = screen_logical_extent;
+    if (dm_uiscreen_surface_size) dm_uiscreen_surface_size((int)screen_logical_extent.width, (int)screen_logical_extent.height);
     uint32_t images = cap.minImageCount + 1; if (cap.maxImageCount && images > cap.maxImageCount) images = cap.maxImageCount;
     VkCompositeAlphaFlagBitsKHR alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR; if (!(cap.supportedCompositeAlpha & alpha)) alpha = cap.supportedCompositeAlpha & -cap.supportedCompositeAlpha;
-    // The final blit is written in upright window coordinates. Prefer the identity surface transform so the
-    // Android presentation engine applies the device's current display orientation; fall back to currentTransform
-    // only when identity is not supported. Device-confirmed: currentTransform (v0.7.7) rotated the upright blit a
-    // second time on ROTATE_90 panels, turning the landscape game portrait and pushing the stick-driven cursor and
-    // the options Display tab off the visible canvas; identity (v0.7.5) keeps the frame, touch overlay, and cursor
-    // upright in landscape.
-    VkSurfaceTransformFlagBitsKHR transform = (cap.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : cap.currentTransform;
-    LOG("[vulkan-surface-transform] supported=%#x current=%#x selected=%#x extent=%ux%u upright_blit=1",cap.supportedTransforms,cap.currentTransform,transform,screen_extent.width,screen_extent.height);
     screen_color_attachment = (cap.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
+    VkSurfaceTransformFlagBitsKHR transform = (cap.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : cap.currentTransform;
+    screen_rotation_code = 0;
+#ifdef DM_VK_SHARPEN_PREROTATE_SPV
+    {
+        const char *pr_env = getenv("DM_VK_PRE_ROTATE");
+        int want_prerotate = pr_env && *pr_env ? (strcmp(pr_env, "0") != 0) : (perf_config_int("pre_rotate", 0) != 0);
+        if (want_prerotate && screen_color_attachment &&
+            (cap.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ||
+             cap.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR ||
+             cap.currentTransform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR)) {
+            transform = cap.currentTransform;
+            if (transform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR) {
+                screen_rotation_code = 1;
+                screen_extent = (VkExtent2D){screen_logical_extent.height, screen_logical_extent.width};
+            } else if (transform == VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR) {
+                screen_rotation_code = 2;
+            } else if (transform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR) {
+                screen_rotation_code = 3;
+                screen_extent = (VkExtent2D){screen_logical_extent.height, screen_logical_extent.width};
+            }
+        }
+    }
+#endif
+    screen_transform = transform;
+    LOG("[vulkan-surface-transform] supported=%#x current=%#x selected=%#x logical=%ux%u swapchain=%ux%u prerotate=%d",
+        cap.supportedTransforms, cap.currentTransform, transform,
+        screen_logical_extent.width, screen_logical_extent.height,
+        screen_extent.width, screen_extent.height, screen_rotation_code);
     VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (screen_color_attachment) usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     LOG("[vulkan-sharpen] surface_color_attachment=%d", screen_color_attachment);
@@ -611,8 +757,107 @@ driver_retry:;
     VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority};
     VkPhysicalDeviceFeatures enable = {.textureCompressionBC = features.textureCompressionBC, .textureCompressionASTC_LDR = features.textureCompressionASTC_LDR, .independentBlend = features.independentBlend, .shaderImageGatherExtended = features.shaderImageGatherExtended, .fragmentStoresAndAtomics = features.fragmentStoresAndAtomics, .vertexPipelineStoresAndAtomics = features.vertexPipelineStoresAndAtomics, .shaderStorageImageReadWithoutFormat = features.shaderStorageImageReadWithoutFormat, .shaderStorageImageWriteWithoutFormat = features.shaderStorageImageWriteWithoutFormat, .occlusionQueryPrecise = features.occlusionQueryPrecise};
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi, .pEnabledFeatures = &enable};
-    const char *swap_extension = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
-    if (surface) { di.enabledExtensionCount = 1; di.ppEnabledExtensionNames = &swap_extension; }
+    const char *device_extensions[16];
+    uint32_t device_extension_count = 0;
+    if (surface) device_extensions[device_extension_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    memset(&gpu_ext, 0, sizeof gpu_ext);
+    gpu_ext.lazy_memory_type = gpu_ext.cached_memory_type = gpu_ext.coherent_memory_type = -1;
+    for (uint32_t i = 0; i < memory_properties.memoryTypeCount; ++i) {
+        VkMemoryPropertyFlags pf = memory_properties.memoryTypes[i].propertyFlags;
+        if (gpu_ext.lazy_memory_type < 0 && (pf & (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)) == (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT))
+            gpu_ext.lazy_memory_type = (int)i;
+        if ((pf & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) == (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) {
+            if (gpu_ext.cached_memory_type < 0 || (pf & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+                gpu_ext.cached_memory_type = (int)i;
+        }
+        if ((pf & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) == (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            if (gpu_ext.coherent_memory_type < 0 || (pf & VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
+                gpu_ext.coherent_memory_type = (int)i;
+        }
+    }
+    VkPhysicalDeviceShaderFloat16Int8FeaturesKHR feat_fp16 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR};
+    VkPhysicalDevice16BitStorageFeaturesKHR feat_16bit = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES_KHR};
+    VkPhysicalDevice8BitStorageFeaturesKHR feat_8bit = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES_KHR};
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT feat_eds1 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
+    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT feat_eds2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
+    VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT feat_vids = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT};
+    {
+        uint32_t ext_count = 0;
+        VkExtensionProperties *exts = NULL;
+        if (vkEnumerateDeviceExtensionProperties(physical, NULL, &ext_count, NULL) == VK_SUCCESS && ext_count > 0 && ext_count <= 4096) {
+            exts = calloc(ext_count, sizeof *exts);
+            if (exts && vkEnumerateDeviceExtensionProperties(physical, NULL, &ext_count, exts) == VK_SUCCESS) {
+                int has_fp16 = device_has_extension_name(exts, ext_count, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
+                int has_16bit = device_has_extension_name(exts, ext_count, VK_KHR_16BIT_STORAGE_EXTENSION_NAME);
+                int has_8bit = device_has_extension_name(exts, ext_count, VK_KHR_8BIT_STORAGE_EXTENSION_NAME);
+                int has_push = device_has_extension_name(exts, ext_count, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+                int has_eds1 = device_has_extension_name(exts, ext_count, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+                int has_eds2 = device_has_extension_name(exts, ext_count, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
+                int has_vids = device_has_extension_name(exts, ext_count, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
+                const char *eds_env = getenv("DM_VK_EXTENDED_DYNAMIC_STATE");
+                int want_eds = eds_env && *eds_env ? (strcmp(eds_env, "0") != 0) : (perf_config_int("extended_dynamic_state", 1) != 0);
+                const char *push_env = getenv("DM_VK_PUSH_DESCRIPTOR");
+                int want_push = push_env && *push_env ? (strcmp(push_env, "0") != 0) : (perf_config_int("push_descriptors", 1) != 0);
+                VkPhysicalDeviceFeatures2 qf2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+                void **qtail = &qf2.pNext;
+                if (has_fp16) { *qtail = &feat_fp16; qtail = &feat_fp16.pNext; }
+                if (has_16bit) { *qtail = &feat_16bit; qtail = &feat_16bit.pNext; }
+                if (has_8bit) { *qtail = &feat_8bit; qtail = &feat_8bit.pNext; }
+                if (has_eds1 && want_eds) { *qtail = &feat_eds1; qtail = &feat_eds1.pNext; }
+                if (has_eds2 && want_eds) { *qtail = &feat_eds2; qtail = &feat_eds2.pNext; }
+                if (has_vids && want_eds) { *qtail = &feat_vids; qtail = &feat_vids.pNext; }
+                if (qf2.pNext) vkGetPhysicalDeviceFeatures2(physical, &qf2);
+                feat_fp16.pNext = feat_16bit.pNext = feat_8bit.pNext = feat_eds1.pNext = feat_eds2.pNext = feat_vids.pNext = NULL;
+                void *dchain = (void *)di.pNext;
+                if (has_fp16 && (feat_fp16.shaderFloat16 || feat_fp16.shaderInt8)) {
+                    device_extensions[device_extension_count++] = VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME;
+                    feat_fp16.pNext = dchain; dchain = &feat_fp16;
+                    gpu_ext.float16_int8 = 1;
+                }
+                if (has_16bit && (feat_16bit.storageBuffer16BitAccess || feat_16bit.uniformAndStorageBuffer16BitAccess)) {
+                    device_extensions[device_extension_count++] = VK_KHR_16BIT_STORAGE_EXTENSION_NAME;
+                    feat_16bit.pNext = dchain; dchain = &feat_16bit;
+                    gpu_ext.storage_16bit = 1;
+                }
+                if (has_8bit && feat_8bit.storageBuffer8BitAccess) {
+                    device_extensions[device_extension_count++] = VK_KHR_8BIT_STORAGE_EXTENSION_NAME;
+                    feat_8bit.pNext = dchain; dchain = &feat_8bit;
+                    gpu_ext.storage_8bit = 1;
+                }
+                if (has_push && want_push) {
+                    VkPhysicalDevicePushDescriptorPropertiesKHR push_props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
+                    VkPhysicalDeviceProperties2 pp2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &push_props};
+                    vkGetPhysicalDeviceProperties2(physical, &pp2);
+                    if (push_props.maxPushDescriptors >= 8) {
+                        device_extensions[device_extension_count++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
+                        gpu_ext.push_descriptor = 1;
+                        gpu_ext.max_push_descriptors = push_props.maxPushDescriptors;
+                    }
+                }
+                if (has_eds1 && want_eds && feat_eds1.extendedDynamicState) {
+                    device_extensions[device_extension_count++] = VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME;
+                    feat_eds1.pNext = dchain; dchain = &feat_eds1;
+                    gpu_ext.extended_dynamic_state = 1;
+                }
+                if (has_eds2 && want_eds && feat_eds2.extendedDynamicState2) {
+                    device_extensions[device_extension_count++] = VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME;
+                    feat_eds2.extendedDynamicState2LogicOp = VK_FALSE;
+                    feat_eds2.extendedDynamicState2PatchControlPoints = VK_FALSE;
+                    feat_eds2.pNext = dchain; dchain = &feat_eds2;
+                    gpu_ext.extended_dynamic_state2 = 1;
+                }
+                if (has_vids && want_eds && feat_vids.vertexInputDynamicState) {
+                    device_extensions[device_extension_count++] = VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME;
+                    feat_vids.pNext = dchain; dchain = &feat_vids;
+                    gpu_ext.vertex_input_dynamic_state = 1;
+                }
+                di.pNext = dchain;
+            }
+            free(exts);
+        }
+    }
+    di.enabledExtensionCount = device_extension_count;
+    di.ppEnabledExtensionNames = device_extension_count ? device_extensions : NULL;
     #ifdef DM_VK_REFERENCE_GATES
     reference_gate_device_setup(&di);
 #endif
@@ -627,6 +872,37 @@ driver_retry:;
 #ifdef __ANDROID__
     if(!dm_vk_driver_load_device(&vk_api,device)){if(initialize_driver_fallback(dm_vk_driver_error(&vk_api)))goto driver_retry;die("Vulkan device dispatch: %s",dm_vk_driver_error(&vk_api));}
 #endif
+    if (gpu_ext.push_descriptor) {
+        gpu_ext.cmd_push_descriptor_set = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(device, "vkCmdPushDescriptorSetKHR");
+        if (!gpu_ext.cmd_push_descriptor_set) gpu_ext.push_descriptor = 0;
+    }
+    if (gpu_ext.extended_dynamic_state) {
+        gpu_ext.cmd_set_cull_mode = (PFN_vkCmdSetCullModeEXT)vkGetDeviceProcAddr(device, "vkCmdSetCullModeEXT");
+        gpu_ext.cmd_set_front_face = (PFN_vkCmdSetFrontFaceEXT)vkGetDeviceProcAddr(device, "vkCmdSetFrontFaceEXT");
+        gpu_ext.cmd_set_primitive_topology = (PFN_vkCmdSetPrimitiveTopologyEXT)vkGetDeviceProcAddr(device, "vkCmdSetPrimitiveTopologyEXT");
+        gpu_ext.cmd_set_depth_test_enable = (PFN_vkCmdSetDepthTestEnableEXT)vkGetDeviceProcAddr(device, "vkCmdSetDepthTestEnableEXT");
+        gpu_ext.cmd_set_depth_write_enable = (PFN_vkCmdSetDepthWriteEnableEXT)vkGetDeviceProcAddr(device, "vkCmdSetDepthWriteEnableEXT");
+        gpu_ext.cmd_set_depth_compare_op = (PFN_vkCmdSetDepthCompareOpEXT)vkGetDeviceProcAddr(device, "vkCmdSetDepthCompareOpEXT");
+        gpu_ext.cmd_set_stencil_test_enable = (PFN_vkCmdSetStencilTestEnableEXT)vkGetDeviceProcAddr(device, "vkCmdSetStencilTestEnableEXT");
+        gpu_ext.cmd_set_stencil_op = (PFN_vkCmdSetStencilOpEXT)vkGetDeviceProcAddr(device, "vkCmdSetStencilOpEXT");
+        if (!gpu_ext.cmd_set_cull_mode || !gpu_ext.cmd_set_front_face || !gpu_ext.cmd_set_primitive_topology ||
+            !gpu_ext.cmd_set_depth_test_enable || !gpu_ext.cmd_set_depth_write_enable || !gpu_ext.cmd_set_depth_compare_op ||
+            !gpu_ext.cmd_set_stencil_test_enable || !gpu_ext.cmd_set_stencil_op)
+            gpu_ext.extended_dynamic_state = 0;
+    }
+    if (gpu_ext.extended_dynamic_state2) {
+        gpu_ext.cmd_set_depth_bias_enable = (PFN_vkCmdSetDepthBiasEnableEXT)vkGetDeviceProcAddr(device, "vkCmdSetDepthBiasEnableEXT");
+        if (!gpu_ext.cmd_set_depth_bias_enable) gpu_ext.extended_dynamic_state2 = 0;
+    }
+    if (gpu_ext.vertex_input_dynamic_state) {
+        gpu_ext.cmd_set_vertex_input = (PFN_vkCmdSetVertexInputEXT)vkGetDeviceProcAddr(device, "vkCmdSetVertexInputEXT");
+        if (!gpu_ext.cmd_set_vertex_input) gpu_ext.vertex_input_dynamic_state = 0;
+    }
+    LOG("[vulkan-ext] fp16=%d s16=%d s8=%d push_desc=%d(max=%u) eds1=%d eds2=%d vids=%d mem(coherent=%d cached=%d lazy=%d)",
+        gpu_ext.float16_int8, gpu_ext.storage_16bit, gpu_ext.storage_8bit,
+        gpu_ext.push_descriptor, gpu_ext.max_push_descriptors,
+        gpu_ext.extended_dynamic_state, gpu_ext.extended_dynamic_state2, gpu_ext.vertex_input_dynamic_state,
+        gpu_ext.coherent_memory_type, gpu_ext.cached_memory_type, gpu_ext.lazy_memory_type);
     vkGetDeviceQueue(device,family,0,&queue);
     VkCommandPoolCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = family};
     VK_CHECK(vkCreateCommandPool(device, &ci, NULL, &commands));
@@ -667,20 +943,88 @@ driver_retry:;
 }
 void mtl_init(void) { pthread_once(&once, initialize); }
 
+static int cached_host_memory_enabled(void) {
+    static int value = -1;
+    if (UNLIKELY(value < 0)) {
+        const char *env = getenv("DM_VK_CACHED_HOST_MEMORY");
+        value = env && *env ? (strcmp(env, "0") != 0) : (perf_config_int("cached_host_memory", 1) != 0);
+        if (value && gpu_ext.cached_memory_type < 0) value = 0;
+        LOG("[vulkan-memory] cached_host_memory=%d (cached_type=%d coherent_type=%d atom=%llu)",
+            value, gpu_ext.cached_memory_type, gpu_ext.coherent_memory_type, (unsigned long long)gpu_limits.nonCoherentAtomSize);
+    }
+    return value;
+}
+enum { BUFFER_FLUSH_QUEUE_CAP = 256 };
+static VkMappedMemoryRange buffer_flush_queue[BUFFER_FLUSH_QUEUE_CAP];
+static uint32_t buffer_flush_count;
+static uint64_t buffer_flush_epoch = 1;
+static void buffer_flush_drain_only(void) {
+    if (!buffer_flush_count) return;
+    VK_CHECK(vkFlushMappedMemoryRanges(device, buffer_flush_count, buffer_flush_queue));
+    buffer_flush_count = 0;
+}
+static void buffer_flush_pending(void) {
+    uniform_flush_dirty_chunks();
+    buffer_flush_drain_only();
+    buffer_flush_epoch++;
+    if (!buffer_flush_epoch) buffer_flush_epoch = 1;
+}
+static void buffer_flush_range_queue(VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, VkDeviceSize capacity) {
+    if (!memory) return;
+    VkDeviceSize atom = gpu_limits.nonCoherentAtomSize;
+    if (!atom) atom = 64;
+    VkDeviceSize aligned_off = offset & ~(atom - 1);
+    VkDeviceSize aligned_size = VK_WHOLE_SIZE;
+    if (size != VK_WHOLE_SIZE) {
+        VkDeviceSize end = ((offset + size + atom - 1) & ~(atom - 1));
+        if (end >= capacity) aligned_size = VK_WHOLE_SIZE;
+        else aligned_size = end - aligned_off;
+    }
+    if (buffer_flush_count >= BUFFER_FLUSH_QUEUE_CAP) buffer_flush_drain_only();
+    buffer_flush_queue[buffer_flush_count++] = (VkMappedMemoryRange){
+        .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+        .memory = memory,
+        .offset = aligned_off,
+        .size = aligned_size
+    };
+}
+static void buffer_mark_dirty(const vk_buffer *b) {
+    if (!b || !b->memory || b->coherent) return;
+    if (b->owner) {
+        if (b->owner->flush_seq == buffer_flush_epoch) return;
+        b->owner->flush_seq = buffer_flush_epoch;
+    }
+    buffer_flush_range_queue(b->memory, 0, VK_WHOLE_SIZE, b->capacity);
+}
+static void buffer_flush_whole(const vk_buffer *b) {
+    if (!b || !b->memory || b->coherent) return;
+    VkMappedMemoryRange range = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = b->memory, .offset = 0, .size = VK_WHOLE_SIZE};
+    VK_CHECK(vkFlushMappedMemoryRanges(device, 1, &range));
+}
+static void buffer_invalidate_whole(const vk_buffer *b) {
+    if (!b || !b->memory || b->coherent) return;
+    VkMappedMemoryRange range = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = b->memory, .offset = 0, .size = VK_WHOLE_SIZE};
+    VK_CHECK(vkInvalidateMappedMemoryRanges(device, 1, &range));
+}
 static unsigned buffer_cache_bucket_index(uint64_t capacity) {
     unsigned shift = (unsigned)__builtin_ctzll(capacity);
     if (shift < BUFFER_CACHE_MIN_SHIFT || shift > BUFFER_CACHE_MAX_SHIFT) die("Invalid cached Vulkan buffer capacity %llu", (unsigned long long)capacity);
     return shift - BUFFER_CACHE_MIN_SHIFT;
+}
+static int buffer_is_small_capacity(uint64_t capacity) {
+    return capacity <= (1ull << BUFFER_CACHE_SMALL_MAX_SHIFT);
 }
 static void buffer_cache_unlink_locked(buffer_owner *owner) {
     unsigned bucket = buffer_cache_bucket_index(owner->cached_capacity);
     if (owner->bucket_prev) owner->bucket_prev->bucket_next = owner->bucket_next;
     else buffer_cache_buckets[bucket] = owner->bucket_next;
     if (owner->bucket_next) owner->bucket_next->bucket_prev = owner->bucket_prev;
+    buffer_owner **head = buffer_is_small_capacity(owner->cached_capacity) ? &buffer_small_lru_head : &buffer_lru_head;
+    buffer_owner **tail = buffer_is_small_capacity(owner->cached_capacity) ? &buffer_small_lru_tail : &buffer_lru_tail;
     if (owner->lru_prev) owner->lru_prev->lru_next = owner->lru_next;
-    else buffer_lru_head = owner->lru_next;
+    else *head = owner->lru_next;
     if (owner->lru_next) owner->lru_next->lru_prev = owner->lru_prev;
-    else buffer_lru_tail = owner->lru_prev;
+    else *tail = owner->lru_prev;
     owner->bucket_prev = owner->bucket_next = owner->lru_prev = owner->lru_next = NULL;
 }
 static void buffer_cache_destroy_entry(buffer_owner *owner) {
@@ -694,6 +1038,9 @@ static int buffer_cache_contains(VkBuffer handle) {
     pthread_mutex_lock(&buffer_cache_lock);
     int found = 0;
     for (buffer_owner *e = buffer_lru_head; e; e = e->lru_next) {
+        if (e->cached_buffer == handle) { found = 1; break; }
+    }
+    if (!found) for (buffer_owner *e = buffer_small_lru_head; e; e = e->lru_next) {
         if (e->cached_buffer == handle) { found = 1; break; }
     }
     pthread_mutex_unlock(&buffer_cache_lock);
@@ -712,11 +1059,14 @@ static vk_buffer buffer_create(uint64_t size) {
         buffer_owner *owner = buffer_cache_buckets[bucket];
         if (owner) {
             buffer_cache_unlink_locked(owner);
-            vk_buffer b = {.buffer = owner->cached_buffer, .memory = owner->cached_memory, .mapped = owner->cached_mapped, .size = size, .capacity = capacity, .owner = owner};
+            vk_buffer b = {.buffer = owner->cached_buffer, .memory = owner->cached_memory, .mapped = owner->cached_mapped, .size = size, .capacity = capacity, .coherent = owner->coherent, .owner = owner};
             owner->cached_buffer = VK_NULL_HANDLE; owner->cached_memory = VK_NULL_HANDLE; owner->cached_mapped = NULL; owner->cached_capacity = 0;
-            buffer_cache_bytes -= capacity; buffer_reuses++; active_buffer_bytes += capacity;
-            atomic_store(&owner->references, 1); owner->activation = activation;
+            if (buffer_is_small_capacity(capacity)) buffer_small_cache_bytes -= capacity;
+            else buffer_cache_bytes -= capacity;
+            buffer_reuses++; active_buffer_bytes += capacity;
+            atomic_store(&owner->references, 1); owner->activation = activation; owner->flush_seq = 0;
             pthread_mutex_unlock(&buffer_cache_lock);
+            if (!b.coherent && recording) buffer_mark_dirty(&b);
             return b;
         }
     }
@@ -728,12 +1078,41 @@ static vk_buffer buffer_create(uint64_t size) {
     VK_CHECK(vkCreateBuffer(device, &ci, NULL, &b.buffer));
     VkMemoryRequirements req; vkGetBufferMemoryRequirements(device, b.buffer, &req);
     uint32_t type = UINT32_MAX;
-    for (uint32_t i = 0; i < memory_properties.memoryTypeCount; ++i)
-        if ((req.memoryTypeBits & (1u << i)) && (memory_properties.memoryTypes[i].propertyFlags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) == (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) { if(type==UINT32_MAX)type=i;if(memory_properties.memoryTypes[i].propertyFlags&VK_MEMORY_PROPERTY_HOST_CACHED_BIT){type=i;break;} }
-    if (type == UINT32_MAX) die("Vulkan has no coherent host-visible buffer memory");
+    int use_cached = cached_host_memory_enabled();
+    // 1) Prefer HOST_VISIBLE | HOST_CACHED | HOST_COHERENT if available.
+    for (uint32_t i = 0; i < memory_properties.memoryTypeCount; ++i) {
+        VkMemoryPropertyFlags pf = memory_properties.memoryTypes[i].propertyFlags;
+        if ((req.memoryTypeBits & (1u << i)) &&
+            (pf & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+            (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            type = i; break;
+        }
+    }
+    // 2) On unified-memory Mali (type 1 = DEVICE_LOCAL | HOST_VISIBLE | HOST_CACHED, non-coherent), use cached memory with batched flush/invalidate.
+    if (type == UINT32_MAX && use_cached) {
+        for (uint32_t i = 0; i < memory_properties.memoryTypeCount; ++i) {
+            VkMemoryPropertyFlags pf = memory_properties.memoryTypes[i].propertyFlags;
+            if ((req.memoryTypeBits & (1u << i)) &&
+                (pf & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) ==
+                (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) {
+                if (type == UINT32_MAX || (pf & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) type = i;
+            }
+        }
+    }
+    // 3) Fallback: HOST_VISIBLE | HOST_COHERENT.
+    if (type == UINT32_MAX) {
+        for (uint32_t i = 0; i < memory_properties.memoryTypeCount; ++i)
+            if ((req.memoryTypeBits & (1u << i)) && (memory_properties.memoryTypes[i].propertyFlags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) == (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+                type = i; break;
+            }
+    }
+    if (type == UINT32_MAX) die("Vulkan has no host-visible buffer memory");
+    b.coherent = (memory_properties.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+    b.owner->coherent = b.coherent;
     VkMemoryAllocateInfo mi = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = type};
     VK_CHECK(vkAllocateMemory(device, &mi, NULL, &b.memory)); VK_CHECK(vkBindBufferMemory(device, b.buffer, b.memory, 0));
     VK_CHECK(vkMapMemory(device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped));
+    if (!b.coherent && recording) buffer_mark_dirty(&b);
     if(probe_active){
         buffer_create_wall_ns += dm_android_clock_ns(CLOCK_MONOTONIC) - probe_wall;
         buffer_create_cpu_ns += dm_android_clock_ns(CLOCK_THREAD_CPUTIME_ID) - probe_cpu;
@@ -750,15 +1129,20 @@ static void buffer_destroy(vk_buffer *b) {
     if (!b->buffer) return;
     if(!b->owner)die("Vulkan buffer missing ownership");unsigned references=atomic_fetch_sub(&b->owner->references,1);if(!references)die("Vulkan buffer ownership underflow");
     if(references>1){memset(b,0,sizeof *b);return;}
-    // GPU 完成后才归还快照；按 LRU 驱逐冷尺寸槽并保持 64 MiB 上限，不复用仍在执行的缓冲。
-    // Return snapshots only after GPU completion; evict cold LRU entries to stay within 64 MiB and never reuse in-flight buffers.
+    // Separate small-buffer pool (<=64 KiB, 16 MiB cap) from large-buffer LRU (96 MiB cap) so large vertex/texture
+    // buffers never evict hot small staging/counter/copy buffers.
     pthread_mutex_lock(&buffer_cache_lock); active_buffer_bytes -= b->capacity;
     if (b->capacity <= (16u << 20)) {
+        int is_small = buffer_is_small_capacity(b->capacity);
+        buffer_owner **head = is_small ? &buffer_small_lru_head : &buffer_lru_head;
+        buffer_owner **tail = is_small ? &buffer_small_lru_tail : &buffer_lru_tail;
+        uint64_t *pool_bytes = is_small ? &buffer_small_cache_bytes : &buffer_cache_bytes;
+        uint64_t limit = is_small ? (16u << 20) : (96u << 20);
         buffer_owner *evict = NULL;
-        while (buffer_lru_tail && buffer_cache_bytes + b->capacity > (64u << 20)) {
-            buffer_owner *victim = buffer_lru_tail;
+        while (*tail && *pool_bytes + b->capacity > limit) {
+            buffer_owner *victim = *tail;
             buffer_cache_unlink_locked(victim);
-            buffer_cache_bytes -= victim->cached_capacity;
+            *pool_bytes -= victim->cached_capacity;
             victim->lru_next = evict;
             evict = victim;
         }
@@ -766,14 +1150,15 @@ static void buffer_destroy(vk_buffer *b) {
         unsigned bucket = buffer_cache_bucket_index(b->capacity);
         owner->cached_buffer = b->buffer; owner->cached_memory = b->memory;
         owner->cached_mapped = b->mapped; owner->cached_capacity = b->capacity;
+        owner->coherent = b->coherent;
         owner->bucket_prev = NULL; owner->bucket_next = buffer_cache_buckets[bucket];
         if (buffer_cache_buckets[bucket]) buffer_cache_buckets[bucket]->bucket_prev = owner;
         buffer_cache_buckets[bucket] = owner;
-        owner->lru_prev = NULL; owner->lru_next = buffer_lru_head;
-        if (buffer_lru_head) buffer_lru_head->lru_prev = owner;
-        else buffer_lru_tail = owner;
-        buffer_lru_head = owner;
-        buffer_cache_bytes += b->capacity;
+        owner->lru_prev = NULL; owner->lru_next = *head;
+        if (*head) (*head)->lru_prev = owner;
+        else *tail = owner;
+        *head = owner;
+        *pool_bytes += b->capacity;
         pthread_mutex_unlock(&buffer_cache_lock);
         while (evict) { buffer_owner *next = evict->lru_next; buffer_cache_destroy_entry(evict); evict = next; }
         memset(b, 0, sizeof *b);
@@ -786,10 +1171,13 @@ static void buffer_destroy(vk_buffer *b) {
 void mtl_buffer_cache_trim(void) {
     pthread_mutex_lock(&buffer_cache_lock);
     buffer_owner *entries = buffer_lru_head;
-    uint64_t released = buffer_cache_bytes;
+    buffer_owner *small_entries = buffer_small_lru_head;
+    uint64_t released = buffer_cache_bytes + buffer_small_cache_bytes;
     buffer_lru_head = buffer_lru_tail = NULL;
+    buffer_small_lru_head = buffer_small_lru_tail = NULL;
     memset(buffer_cache_buckets, 0, sizeof buffer_cache_buckets);
     buffer_cache_bytes = 0;
+    buffer_small_cache_bytes = 0;
     pthread_mutex_unlock(&buffer_cache_lock);
     uint64_t count = 0;
     while (entries) {
@@ -798,23 +1186,90 @@ void mtl_buffer_cache_trim(void) {
         entries = next;
         count++;
     }
+    while (small_entries) {
+        buffer_owner *next = small_entries->lru_next;
+        buffer_cache_destroy_entry(small_entries);
+        small_entries = next;
+        count++;
+    }
     LOG("[vulkan-memory] idle_buffer_cache_trimmed count=%llu released_bytes=%llu",
         (unsigned long long)count,(unsigned long long)released);
+}
+enum { POOL_RADIX_SHIFT = 20, POOL_RADIX_SIZE = 8192, POOL_SLOT_CAP = 4096 };
+typedef struct pool_slot { const uint8_t *base; uint64_t size; _Atomic int live; } pool_slot;
+static pool_slot pool_slots[POOL_SLOT_CAP];
+static _Atomic int pool_radix[POOL_RADIX_SIZE];
+static void pool_radix_add_locked(int slot, uintptr_t base, uint64_t size) {
+    if (!size) return;
+    uintptr_t first = base >> POOL_RADIX_SHIFT, last = (base + size - 1) >> POOL_RADIX_SHIFT;
+    if (last - first >= POOL_RADIX_SIZE) return;
+    int tag = slot + 1;
+    for (uintptr_t c = first; c <= last; c++) {
+        unsigned idx = (unsigned)(c & (POOL_RADIX_SIZE - 1));
+        int cur = atomic_load_explicit(&pool_radix[idx], memory_order_relaxed);
+        if (cur == 0 || cur == tag) atomic_store_explicit(&pool_radix[idx], tag, memory_order_release);
+        else atomic_store_explicit(&pool_radix[idx], -1, memory_order_release);
+    }
+}
+static void pool_radix_del_locked(int slot, uintptr_t base, uint64_t size) {
+    if (!size) return;
+    uintptr_t first = base >> POOL_RADIX_SHIFT, last = (base + size - 1) >> POOL_RADIX_SHIFT;
+    if (last - first >= POOL_RADIX_SIZE) return;
+    int tag = slot + 1;
+    for (uintptr_t c = first; c <= last; c++) {
+        unsigned idx = (unsigned)(c & (POOL_RADIX_SIZE - 1));
+        if (atomic_load_explicit(&pool_radix[idx], memory_order_relaxed) == tag)
+            atomic_store_explicit(&pool_radix[idx], 0, memory_order_release);
+    }
 }
 void mtl_pool_add(const void *mem, uint64_t size) {
     mtl_init(); if (!mem || !size || size > UINTPTR_MAX - (uintptr_t)mem) die("Invalid NVN pool");
     if (getenv("DM_VK_TRACE")) { Dl_info info; dladdr((void *)mtl_pool_add, &info); LOG("[vulkan] pool=%p+%llu host=%p thread=%lu stack=%p", mem, (unsigned long long)size, info.dli_fbase, (unsigned long)pthread_self(), __builtin_frame_address(0)); }
     pool_range *p = calloc(1, sizeof *p); if (!p) die("NVN pool allocation");
-    p->base = mem; p->size = size; pthread_mutex_lock(&pools_lock); p->next = pools; pools = p; pthread_mutex_unlock(&pools_lock); atomic_fetch_add(&pool_adds, 1);
+    p->base = mem; p->size = size;
+    pthread_mutex_lock(&pools_lock);
+    p->next = pools; pools = p;
+    for (int i = 0; i < POOL_SLOT_CAP; i++) {
+        if (!atomic_load_explicit(&pool_slots[i].live, memory_order_relaxed)) {
+            pool_slots[i].base = mem; pool_slots[i].size = size;
+            atomic_store_explicit(&pool_slots[i].live, 1, memory_order_release);
+            pool_radix_add_locked(i, (uintptr_t)mem, size);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&pools_lock); atomic_fetch_add(&pool_adds, 1);
 }
 void mtl_pool_del(const void *mem) {
     mtl_finish();pthread_mutex_lock(&queue_lock);
     pthread_mutex_lock(&pools_lock); pool_range **link = &pools;
     while (*link && (*link)->base != mem) link = &(*link)->next;
-    if (*link) { pool_range *p = *link; *link = p->next; read_cache_remove((uintptr_t)p->base,p->size); free(p); } pthread_mutex_unlock(&pools_lock);
+    if (*link) {
+        pool_range *p = *link; *link = p->next;
+        for (int i = 0; i < POOL_SLOT_CAP; i++) {
+            if (atomic_load_explicit(&pool_slots[i].live, memory_order_relaxed) && pool_slots[i].base == p->base) {
+                pool_radix_del_locked(i, (uintptr_t)p->base, p->size);
+                atomic_store_explicit(&pool_slots[i].live, 0, memory_order_release);
+                break;
+            }
+        }
+        read_cache_remove((uintptr_t)p->base,p->size); free(p);
+    }
+    pthread_mutex_unlock(&pools_lock);
     pthread_mutex_unlock(&queue_lock);
 }
 int mtl_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off) {
+    int tag = atomic_load_explicit(&pool_radix[(addr >> POOL_RADIX_SHIFT) & (POOL_RADIX_SIZE - 1)], memory_order_acquire);
+    if (LIKELY(tag > 0)) {
+        const pool_slot *s = &pool_slots[tag - 1];
+        if (LIKELY(atomic_load_explicit(&s->live, memory_order_acquire))) {
+            uint64_t base = (uintptr_t)s->base;
+            if (LIKELY(addr >= base && addr - base <= s->size && len <= s->size - (addr - base))) {
+                if (buf) *buf = (void *)s->base;
+                if (off) *off = addr - base;
+                return 1;
+            }
+        }
+    }
     int found = 0; pthread_mutex_lock(&pools_lock);
     for (pool_range *p = pools; p; p = p->next) { uint64_t base = (uintptr_t)p->base;
         if (addr >= base && addr - base <= p->size && len <= p->size - (addr - base)) { if (buf) *buf = (void *)p->base; if (off) *off = addr - base; found = 1; break; } }
@@ -826,6 +1281,7 @@ static post_op *post_new(int kind) {
     p->kind = kind;p->order=++post_order; *post_tail = p; post_tail = &p->next;
     if(kind==0){*post_copy_tail=p;post_copy_tail=&p->copy_next;}
     if(kind==1||kind==2)pending_host_sync=1;
+    if(kind==4){samples_query_armed=1;samples_query_armed_frame=presents;}
     return p;
 }
 
@@ -834,12 +1290,15 @@ static post_op *post_new(int kind) {
 #include "nvn_vulkan_forward.inc"
 
 void mtl_sub_begin(void) {
-    mtl_init(); pthread_mutex_lock(&queue_lock); if (recording) die("Nested NVN submission");
+    mtl_init();
+    static _Thread_local int record_thread_pinned;
+    if (UNLIKELY(!record_thread_pinned)) { record_thread_pinned = 1; dm_android_pin_big_cores("nvn-record"); }
+    pthread_mutex_lock(&queue_lock); if (recording) die("Nested NVN submission");
     if(vulkan_diag_enabled())snapshot_diag_poll();
     unsigned slot=async_begin_locked();batch_resources_select(slot);forward_reset();forward_scope_marker=NULL;if(vulkan_diag_enabled())pending_index_report();
     VK_CHECK(vkResetCommandBuffer(command, 0));
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-    VK_CHECK(vkBeginCommandBuffer(command, &bi)); recording = 1;graphics_command_reset(); post_first = NULL; post_tail = &post_first;post_copy_first=NULL;post_copy_tail=&post_copy_first;pending_host_sync=0;post_order=0; batch_draws = 0;used_queries=0;
+    VK_CHECK(vkBeginCommandBuffer(command, &bi)); recording = 1;dirty_shader_writes = 0;pending_host_read_barrier = 0;graphics_command_reset(); post_first = NULL; post_tail = &post_first;post_copy_first=NULL;post_copy_tail=&post_copy_first;pending_host_sync=0;post_order=0; batch_draws = 0;used_queries=0;
     if(batch_times){vkCmdResetQueryPool(command,batch_times,0,2);vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,batch_times,0);}
     async_current->chunk_started=dm_android_clock_ns(CLOCK_MONOTONIC);
 }
@@ -865,7 +1324,7 @@ static int write_trace_enabled(void) {
         // Environment first; otherwise perf.conf's write_trace. On by default: the history only prints on a
         // crash and costs 64 records, far less than the diagnostic value.
         const char *e=getenv("DM_VK_WRITE_TRACE");
-        value=e&&*e?(strcmp(e,"0")!=0):perf_config_int("write_trace",1);
+        value=e&&*e?(strcmp(e,"0")!=0):perf_config_int("write_trace",vulkan_diag_enabled()?1:0);
         if(value)LOG("[vulkan-write-trace] enabled slots=%u",(unsigned)DM_VK_WRITE_TRACE_SLOTS);}
     return value;
 }
@@ -1077,12 +1536,27 @@ static void snapshot_read_account(uint64_t size) {
     }
     snapshot_bytes += size;
 }
+static int snapshot_small_heap_copy_enabled(void) {
+#ifdef DM_VK_REFERENCE_GATES
+    return 0;
+#else
+    static int value = -1;
+    if (UNLIKELY(value < 0)) {
+        const char *env = getenv("DM_VK_SMALL_HEAP_COPY");
+        value = env && *env ? (strcmp(env, "0") != 0) : (perf_config_int("small_heap_copy", 1) != 0);
+    }
+    return value;
+#endif
+}
 static int snapshot_read(uintptr_t address, void *destination, uint64_t size) {
     if (size > UINTPTR_MAX - address) return -1;
     // 按命令顺序覆盖尚未发布的复制结果；客体内存仍到提交完成时才改变。
     // Overlay pending copy results in command order; guest memory still changes only when submission completes.
     if(!async_read_known_full_copy(address,destination,size)){
-        if(dm_android_read_memory(address,destination,size))return -1;
+        int copied=0;
+        if(snapshot_small_heap_copy_enabled()&&snapshot_heap_api_available()&&size<=SIZE_MAX)
+            copied=dm_android_guest_heap_copy_owned(address,destination,(size_t)size);
+        if(!copied&&dm_android_read_memory(address,destination,size))return -1;
         async_overlay_copies(address,destination,size);
     }
     snapshot_read_account(size);return 0;
@@ -1104,15 +1578,15 @@ static int snapshot_read_owned(uintptr_t address,const vk_buffer *destination,ui
         owned_snapshot_stats.known_calls++;owned_snapshot_stats.known_bytes+=size;
     }else{
         int copied=0;
-        if(size<=65536)owned_snapshot_stats.small_fallback++;
+        if(size<=65536&&!snapshot_small_heap_copy_enabled())owned_snapshot_stats.small_fallback++;
         else if(!snapshot_heap_api_available())owned_snapshot_stats.absent_fallback++;
         else{
-            uint64_t started=snapshot_diagnostic_clock();
+            uint64_t started=vulkan_diag_enabled()?snapshot_diagnostic_clock():0;
             copied=dm_android_guest_heap_copy_owned(address,destination->mapped,(size_t)size);
-            uint64_t ended=snapshot_diagnostic_clock();
+            uint64_t ended=vulkan_diag_enabled()?snapshot_diagnostic_clock():0;
             if(copied!=0&&copied!=1)die("Vulkan owned heap copy contract: result=%d",copied);
             if(copied){owned_snapshot_stats.heap_calls++;owned_snapshot_stats.heap_bytes+=size;
-                if(started&&ended>=started)owned_snapshot_stats.heap_valid_wall_ns+=ended-started;else owned_snapshot_stats.heap_clock_unavailable++;
+                if(started&&ended>=started)owned_snapshot_stats.heap_valid_wall_ns+=ended-started;else if(vulkan_diag_enabled())owned_snapshot_stats.heap_clock_unavailable++;
             }else owned_snapshot_stats.refused_fallback++;
         }
         if(!copied){owned_snapshot_stats.safe_calls++;owned_snapshot_stats.safe_requested_bytes+=size;
@@ -1121,6 +1595,7 @@ static int snapshot_read_owned(uintptr_t address,const vk_buffer *destination,ui
         // A heap copy is still the current guest baseline; retain ordered overlays from every pending/current known copy.
         async_overlay_copies(address,destination->mapped,size);
     }
+    buffer_mark_dirty(destination);
     snapshot_read_account(size);return 0;
 }
 static int snapshot_pending(uintptr_t address, uint64_t size) {
@@ -1206,12 +1681,26 @@ void mtl_sub_copy(uint64_t src, uint64_t dst, uint64_t n) {
     // Retain known CPU input until GPU completion publishes it; avoid redundant temporary-buffer copies.
     copy_bytes += n;
 }
+static void mtl_sub_update_ub(const void *inline_src, uint64_t dst, uint64_t n) {
+    if (!n) return;
+    if (!mtl_addr(dst, n, NULL, NULL)) die("NVN update_ub destination outside pools: %#llx + %llu", (unsigned long long)dst, (unsigned long long)n);
+    snapshot_prepare();
+    post_op *p = post_new(0); p->size = n;
+    p->source = buffer_create(n); p->output = p->source;
+    memcpy(p->source.mapped, inline_src, n);
+    buffer_mark_dirty(&p->source);
+    p->destination = (void *)(uintptr_t)dst;
+    post_register_range(p);
+    copy_bytes += n;
+}
 void mtl_sub_event(volatile uint32_t *val, uint32_t mode, uint32_t value) { post_op *p = post_new(1); p->event = val; p->mode = mode; p->value = value;post_register_range(p); }
-void mtl_sub_counter(uint64_t addr, uint32_t type) { graphics_pass_end();post_op *p = post_new(2); p->destination = (void *)(uintptr_t)addr; p->value = type;p->size=16;post_register_range(p);counter_gpu_record(p); }
+void mtl_sub_counter(uint64_t addr, uint32_t type) { if(type==NVN_COUNTER_TYPE_SAMPLES_PASSED){samples_query_armed=1;samples_query_armed_frame=presents;} graphics_pass_end();post_op *p = post_new(2); p->destination = (void *)(uintptr_t)addr; p->value = type;p->size=16;post_register_range(p);counter_gpu_record(p); }
 uint64_t mtl_sub_commit(void) {
     if (!recording) die("NVN commit without begin");
     graphics_pass_end();
     image_flush_all_pending_clears();
+    flush_pending_host_read_barrier();
+    tbdr_sub_handles = NULL; tbdr_sub_handle_count = 0; tbdr_sub_handle_index = 0;
     if(batch_times)vkCmdWriteTimestamp(command,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,batch_times,2*async_current->chunk_index+1);
     async_record_query_readback_locked();
     VK_CHECK(vkEndCommandBuffer(command));
@@ -1242,20 +1731,45 @@ void mtl_drain(void) { mtl_init();mtl_finish(); pthread_mutex_lock(&queue_lock);
 
 static void execute(const uint8_t *p, unsigned depth) {
     if (depth > 32) die("NVN command call recursion");
+    tbdr_exec_depth = (int)depth;
     for (uint64_t count = 0; count < 10000000; ++count) {
         op_hdr h; memcpy(&h, p, sizeof h); const uint8_t *a = p + sizeof h;
-        if (h.size < 8 || (h.size & 7) || h.op >= OP_COUNT_) die("Malformed NVN packet op=%u size=%u", h.op, h.size);
+        if (UNLIKELY(h.size < 8 || (h.size & 7) || h.op >= OP_COUNT_)) die("Malformed NVN packet op=%u size=%u", h.op, h.size);
+        if (depth == 0) tbdr_exec_next = p + h.size;
         uint64_t v[3] = {0}; size_t payload = h.size - 8; memcpy(v, a, payload < sizeof v ? payload : sizeof v);
         switch (h.op) {
-            case OP_END: return;
+            case OP_END: if (depth == 0) tbdr_exec_next = NULL; return;
             case OP_BEGIN: break;
             case OP_JUMP: p = (const uint8_t *)(uintptr_t)v[0]; continue;
-            case OP_CALL: execute((const uint8_t *)(uintptr_t)v[0], depth + 1); break;
+            case OP_CALL: execute((const uint8_t *)(uintptr_t)v[0], depth + 1); tbdr_exec_depth = (int)depth; break;
             case OP_SIGNAL_EVENT: { uint32_t mode, value; memcpy(&mode, a + 8, 4); memcpy(&value, a + 12, 4); mtl_sub_event((void *)(uintptr_t)v[0], mode, value); break; }
             case OP_REPORT_COUNTER: mtl_sub_counter(v[1], v[0]); break;
             case OP_COPY_B2B: mtl_sub_copy(v[0], v[1], v[2]); break;
-            case OP_UPDATE_UB: if (v[1] > payload - 16) die("Short NVN uniform packet"); mtl_sub_copy((uintptr_t)(a + 16), v[0], v[1]); break;
-            case OP_BARRIER: { graphics_pass_end();VkMemoryBarrier b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT}; vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b, 0, NULL, 0, NULL); break; }
+            case OP_UPDATE_UB: if (v[1] > payload - 16) die("Short NVN uniform packet"); mtl_sub_update_ub(a + 16, v[0], v[1]); break;
+            case OP_BARRIER: {
+                if (!smart_barrier_enabled()) {
+                    graphics_pass_end();
+                    VkMemoryBarrier b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+                    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b, 0, NULL, 0, NULL);
+                } else {
+                    int32_t bits = 0;
+                    if (payload >= 4) memcpy(&bits, a, 4);
+                    // Primitive/fragment order within a pass and texture hazards are already guaranteed by Vulkan and image_access().
+                    // Only emit a targeted shader-storage barrier when shader writes occurred and INVALIDATE_SHADER/INDIRECT is requested.
+                    if ((bits & (NVN_BARRIER_INVALIDATE_SHADER_BIT | NVN_BARRIER_ORDER_INDIRECT_DATA_BIT)) && dirty_shader_writes) {
+                        graphics_pass_end();
+                        VkMemoryBarrier b = {
+                            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT
+                        };
+                        VkPipelineStageFlags stg = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                        vkCmdPipelineBarrier(command, stg, stg, 0, 1, &b, 0, NULL, 0, NULL);
+                        dirty_shader_writes = 0;
+                    }
+                }
+                break;
+            }
             case OP_SET_TEX_POOL: state.texture_pool = ((const p_set_pool *)a)->pool; break;
             case OP_SET_SAMP_POOL: state.sampler_pool = ((const p_set_pool *)a)->pool; break;
             case OP_BIND_PROGRAM: state.program = ((const p_bind_program *)a)->prog; break;
@@ -1280,15 +1794,26 @@ static void execute(const uint8_t *p, unsigned depth) {
                 } break; }
             case OP_BIND_UBO: case OP_BIND_SSBO: { const p_bind_buf *b = (const void *)a; if (b->stage < 0 || b->stage >= 6 || b->index < 0 || b->index >= 16) die("NVN buffer binding bounds");
                 p_bind_buf *dst=h.op==OP_BIND_UBO?&state.ubo[b->stage][b->index]:&state.ssbo[b->stage][b->index];
-                // c0 只依赖绑定的地址/大小；compute 还包含 UBO 地址表。
-                // c0 depends only on bound addresses/sizes; compute also includes the UBO table.
-                if((h.op==OP_BIND_SSBO||b->stage==5)&&(dst->addr!=b->addr||dst->size!=b->size))uniform_drivers[b->stage][0].state_valid=0;
+                // c0 只依赖绑定的地址/大小；compute 还包含 UBO 地址表。就地维护影子表，跳过每 475 次构建的全表清零与扫描。
+                if((h.op==OP_BIND_SSBO||b->stage==5)&&(dst->addr!=b->addr||dst->size!=b->size)){
+                    uniform_drivers[b->stage][0].state_valid=0;
+                    unsigned off=(h.op==OP_BIND_UBO)?(0x210u+16u*(unsigned)b->index):((b->stage==0?0x110u:b->stage==5?0x310u:0x510u)+16u*(unsigned)b->index);
+                    uint32_t sz=(uint32_t)b->size;
+                    memcpy(c0_shadow[b->stage]+off,&b->addr,8);
+                    memcpy(c0_shadow[b->stage]+off+8,&sz,4);
+                }
                 *dst=*b;break; }
             case OP_BIND_TEX: case OP_BIND_SAMP: case OP_BIND_IMG: { const p_bind_handles *b = (const void *)a; int max = h.op == OP_BIND_IMG ? 32 : 128; if (b->stage < 0 || b->stage >= 6 || b->first < 0 || b->n < 0 || b->first + b->n > max) die("NVN handle binding bounds"); uint64_t *dst = h.op == OP_BIND_IMG ? state.images[b->stage] : h.op == OP_BIND_TEX ? state.textures[b->stage] : state.samplers[b->stage];
-                // driver 表仅编码低32位，image 表只编码前8项；实际资源绑定仍使用完整 state。
-                // Driver tables encode low 32 bits and only eight image slots; resource binding still uses full state.
+                // driver 表仅编码低32位，image 表只编码前8项；就地更新 c2_shadow，避免每 475 次构建重扫 256 个槽位。
                 int limit=h.op==OP_BIND_IMG?8:128;
-                if(uniform_drivers[b->stage][1].state_valid)for(int i=0;i<b->n&&b->first+i<limit;i++)if((uint32_t)dst[b->first+i]!=(uint32_t)b->h[i]){uniform_drivers[b->stage][1].state_valid=0;break;}
+                unsigned base_off=h.op==OP_BIND_IMG?0x120u:h.op==OP_BIND_TEX?0x168u:0x568u;
+                for(int i=0;i<b->n&&b->first+i<limit;i++){
+                    uint32_t v32=(uint32_t)b->h[i];
+                    if((uint32_t)dst[b->first+i]!=v32){
+                        uniform_drivers[b->stage][1].state_valid=0;
+                        memcpy(c2_shadow[b->stage]+base_off+8u*(unsigned)(b->first+i),&v32,4);
+                    }
+                }
                 memcpy(dst + b->first, b->h, b->n * sizeof *dst); break; }
             case OP_BIND_VATTR: { const p_bind_vattr *b = (const void *)a; if (b->first < 0 || b->n < 0 || b->first + b->n > 16) die("NVN vertex attribute bounds"); memcpy(state.attributes + b->first, b->st, b->n * sizeof *state.attributes); break; }
             case OP_BIND_VSTREAM: { const p_bind_vstream *b = (const void *)a; if (b->first < 0 || b->n < 0 || b->first + b->n > 16) die("NVN vertex stream bounds"); memcpy(state.streams + b->first, b->st, b->n * sizeof *state.streams); break; }
@@ -1307,9 +1832,9 @@ static void execute(const uint8_t *p, unsigned depth) {
     }
     die("NVN command traversal exceeds limit");
 }
-void mtl_exec(const uint8_t *handle) { execute(handle, 0); }
-void mtl_exec_rest(const uint64_t *handles, int n) { (void)handles; (void)n; }
-void mtl_sub_index(const uint64_t *handles, int n) { (void)handles; (void)n; }
+void mtl_exec(const uint8_t *handle) { execute(handle, 0); tbdr_exec_next = NULL; }
+void mtl_exec_rest(const uint64_t *handles, int n) { tbdr_sub_handles = handles; tbdr_sub_handle_count = n; tbdr_sub_handle_index = 0; }
+void mtl_sub_index(const uint64_t *handles, int n) { tbdr_sub_handles = handles; tbdr_sub_handle_count = n; tbdr_sub_handle_index = 0; }
 
 // 未启用的优化和性能采样返回零/未知；实际绘制和读回入口绝不伪造成功。
 // Disabled optimizations and performance samples return zero/unknown; drawing and readback never fake success.
@@ -1367,6 +1892,7 @@ uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {
     uint64_t previous_acquire_ns=previous_start?(dm_android_clock_ns(CLOCK_MONOTONIC)-previous_start):0;
     if(dm_cpu_phases_enabled&&previous_start)dm_cpu_phase_end(DM_CPU_PHASE_WAIT_PRIOR,previous_start);
     uint64_t ticket=++presents;graphics_probe_capture(ticket);
+    if(samples_query_armed && ticket > samples_query_armed_frame + 120) samples_query_armed = 0;
     if(vulkan_diag_enabled()&&!(ticket%60))LOG("[vulkan-prior-acquire] frame=%llu queued=%llu slot=%u reuse_ticket=%llu wait=%.3f ms scope=reused_binary_acquire_semaphore current_guest_publication=async",(unsigned long long)ticket,(unsigned long long)completion_ticket,acquire_slot,(unsigned long long)previous_acquire,previous_acquire_ns/1e6);
     if (swapchain) {
         // Each acquire semaphore has its own completion ticket; wait only when the ring reuses that semaphore.
@@ -1397,11 +1923,11 @@ uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {
                 wide_gameplay?"wide-gameplay":"ui-or-16:9",crop_result,t->d.width,t->d.height,
                 rect[3],rect[4],rect[5],rect[6],sx,sy,sw,sh,screen_extent.width,screen_extent.height);}
         if (dm_uiscreen_presented_size) dm_uiscreen_presented_size(sw, sh);
-        int dw,dh,x,y;dm_ui_fit_rect(sw,sh,(int)screen_extent.width,(int)screen_extent.height,&x,&y,&dw,&dh);
+        int dw,dh,x,y;dm_ui_fit_rect(sw,sh,(int)screen_logical_extent.width,(int)screen_logical_extent.height,&x,&y,&dw,&dh);
         if(changed)LOG("[vulkan-present-fit] opmode=%s active=%dx%d selected=%dx%d destination=%d,%d %dx%d scale=%.6f/%.6f aspect_error_ppm=%.1f",
             getenv("DM_OPMODE")?getenv("DM_OPMODE"):"unset",rw,rh,sw,sh,x,y,dw,dh,sw>0?(double)dw/sw:0.0,sh>0?(double)dh/sh:0.0,
             sw>0&&sh>0&&dw>0&&dh>0?((double)dw*sh/((double)dh*sw)-1.0)*1000000.0:0.0);
-        int has_bars = x != 0 || y != 0 || dw != (int)screen_extent.width || dh != (int)screen_extent.height;
+        int has_bars = x != 0 || y != 0 || dw != (int)screen_logical_extent.width || dh != (int)screen_logical_extent.height;
         screen_submit_kind composition = SCREEN_SUBMIT_SHARPEN;
         if (!sharpen_draw(e, index, has_bars, sx, sy, sw, sh, x, y, dw, dh)) {
             composition = SCREEN_SUBMIT_BLIT;

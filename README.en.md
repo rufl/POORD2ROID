@@ -1,5 +1,5 @@
 # POORD2ROID — Diablo II: Resurrected on Android on Mali-G77 MC9 / Xiaomi 11T
-- [Português](README.md) · [Latest release v0.7.8](https://github.com/rufl/POORD2ROID/releases/tag/v0.7.8) · [Changelog](CHANGELOG.md) · [Complete driver matrix](docs/ANDROID_GPU_DRIVER.md) · [Source](https://github.com/rufl/POORD2ROID) · [Licenses and credits](THIRD-PARTY-NOTICES.md)
+- [Português](README.md) · [Latest release v0.8.0](https://github.com/rufl/POORD2ROID/releases/tag/v0.8.0) · [Changelog](CHANGELOG.md) · [Complete driver matrix](docs/ANDROID_GPU_DRIVER.md) · [Source](https://github.com/rufl/POORD2ROID) · [Licenses and credits](THIRD-PARTY-NOTICES.md)
 
 An experimental Android port for running the Nintendo Switch version of **Diablo II: Resurrected** on compatible Android devices. It runs the game's ARM64 code through an NVN→Vulkan compatibility layer; it is not a conventional emulator.
 
@@ -15,12 +15,12 @@ The APK contains the launcher and port, not game data. Use the import flow suppo
 
 ## Install and run
 
-1. Get the current APK from [v0.7.8](https://github.com/rufl/POORD2ROID/releases/tag/v0.7.8), browse all [Releases](https://github.com/rufl/POORD2ROID/releases), or build it using [`docs/BUILD_ON_WINDOWS.md`](docs/BUILD_ON_WINDOWS.md). Install only an APK whose source and signing identity you trust.
+1. Get the current APK from [v0.8.0](https://github.com/rufl/POORD2ROID/releases/tag/v0.8.0), browse all [Releases](https://github.com/rufl/POORD2ROID/releases), or build it using [`docs/BUILD_ON_WINDOWS.md`](docs/BUILD_ON_WINDOWS.md). Install only an APK whose source and signing identity you trust.
 2. Open the launcher and import a data package prepared from your own game files.
 3. Start with **System Vulkan**. Try alternative drivers one at a time and only when listed for your device.
 4. Launch the game. For failures, collect logs as described in the build guide and include device model, Android version, GPU, selected driver, and relevant logs in an issue. Never attach keys or game files.
 
-Versions after v0.7.6 correct Android surface orientation selection: `preTransform` now uses `currentTransform` so the game framebuffer, touch overlay, and cursor share one orientation, with `identity` only as the fallback when `currentTransform` is unsupported. v0.7.8 also adds a persistent in-menu sharpening control with a linear-blit fallback when the Vulkan pass is unavailable. The complete package-only APK, Java launcher/game activity, `classes.dex`, normal/large touch-layout profiles, and recent native changes are retained. No Android device was attached for final visual confirmation; version, size, and SHA-256 are recorded in the [changelog](CHANGELOG.md).
+v0.8.0 introduces a comprehensive Mali-G77 / ARM64 performance overhaul (AFBC restoration via lazy `STORAGE_BIT` and optimal Vulkan layouts, `HOST_CACHED` Vulkan memory with batched flush/invalidate, split small/large buffer caches, compact UBO ring arena, hardware ARMv8 CRC32C hashing, `process_vm_readv` elimination, smart barriers and TBDR `LOAD/STORE_OP_DONT_CARE`, lock-free descriptor mirroring, Big/Little CPU affinity + GameManager/thermal hooks, 3-tap FP16 sharpening, extended dynamic state, retained PSO warm-up, and an ARMv8.2 + ThinLTO non-debuggable release build) while keeping the same signing certificate as v0.7.8/v0.7.9.1 for in-place updates without reimporting game data. No Android device was attached for matched A/B benchmarking; version, size, and SHA-256 are recorded in the [changelog](CHANGELOG.md).
 
 The launcher supports touch controls and Android/HID game controllers. The GameSir G8+ has not been specifically validated; operation depends on how Android exposes it as a compatible controller.
 

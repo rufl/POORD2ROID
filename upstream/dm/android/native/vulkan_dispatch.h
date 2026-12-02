@@ -111,6 +111,7 @@
     X(vkDestroySwapchainKHR) \
     X(vkDeviceWaitIdle) \
     X(vkEndCommandBuffer) \
+    X(vkFlushMappedMemoryRanges) \
     X(vkFreeCommandBuffers) \
     X(vkFreeDescriptorSets) \
     X(vkFreeMemory) \
@@ -120,6 +121,7 @@
     X(vkGetImageMemoryRequirements) \
     X(vkGetPipelineCacheData) \
     X(vkGetSwapchainImagesKHR) \
+    X(vkInvalidateMappedMemoryRanges) \
     X(vkMapMemory) \
     X(vkQueuePresentKHR) \
     X(vkQueueSubmit) \
@@ -219,6 +221,7 @@
 #define vkDestroySwapchainKHR(...) (DM_VK_DISPATCH_CONTEXT.vkDestroySwapchainKHR)(__VA_ARGS__)
 #define vkDeviceWaitIdle(...) (DM_VK_DISPATCH_CONTEXT.vkDeviceWaitIdle)(__VA_ARGS__)
 #define vkEndCommandBuffer(...) (DM_VK_DISPATCH_CONTEXT.vkEndCommandBuffer)(__VA_ARGS__)
+#define vkFlushMappedMemoryRanges(...) (DM_VK_DISPATCH_CONTEXT.vkFlushMappedMemoryRanges)(__VA_ARGS__)
 #define vkEnumerateDeviceExtensionProperties(...) (DM_VK_DISPATCH_CONTEXT.vkEnumerateDeviceExtensionProperties)(__VA_ARGS__)
 #define vkEnumeratePhysicalDevices(...) (DM_VK_DISPATCH_CONTEXT.vkEnumeratePhysicalDevices)(__VA_ARGS__)
 #define vkFreeCommandBuffers(...) (DM_VK_DISPATCH_CONTEXT.vkFreeCommandBuffers)(__VA_ARGS__)
@@ -242,6 +245,7 @@
 #define vkGetPhysicalDeviceSurfaceFormatsKHR(...) (DM_VK_DISPATCH_CONTEXT.vkGetPhysicalDeviceSurfaceFormatsKHR)(__VA_ARGS__)
 #define vkGetPhysicalDeviceSurfaceSupportKHR(...) (DM_VK_DISPATCH_CONTEXT.vkGetPhysicalDeviceSurfaceSupportKHR)(__VA_ARGS__)
 #define vkGetSwapchainImagesKHR(...) (DM_VK_DISPATCH_CONTEXT.vkGetSwapchainImagesKHR)(__VA_ARGS__)
+#define vkInvalidateMappedMemoryRanges(...) (DM_VK_DISPATCH_CONTEXT.vkInvalidateMappedMemoryRanges)(__VA_ARGS__)
 #define vkMapMemory(...) (DM_VK_DISPATCH_CONTEXT.vkMapMemory)(__VA_ARGS__)
 #define vkQueuePresentKHR(...) (DM_VK_DISPATCH_CONTEXT.vkQueuePresentKHR)(__VA_ARGS__)
 #define vkQueueSubmit(...) (DM_VK_DISPATCH_CONTEXT.vkQueueSubmit)(__VA_ARGS__)

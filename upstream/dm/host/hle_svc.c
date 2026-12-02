@@ -58,10 +58,26 @@ static size_t heap_current_size(void) {
 #endif
 }
 #ifdef __ANDROID__
+static _Thread_local int g_heap_lease_depth;
+int dm_android_guest_heap_lease_begin(void) {
+    if (g_heap_lease_depth > 0) { g_heap_lease_depth++; return 1; }
+    if (!atomic_load_explicit(&g_mem_ready, memory_order_acquire)) return 0;
+    if (pthread_rwlock_tryrdlock(&g_heap_map_lock)) return 0;
+    g_heap_lease_depth = 1;
+    return 1;
+}
+void dm_android_guest_heap_lease_end(void) {
+    if (g_heap_lease_depth <= 0) return;
+    if (--g_heap_lease_depth == 0) pthread_rwlock_unlock(&g_heap_map_lock);
+}
 int dm_android_guest_heap_copy_owned(uintptr_t source, void *destination, size_t size) {
     int saved_errno = errno, copied = 0;
-    if (!size || !atomic_load_explicit(&g_mem_ready, memory_order_acquire)) goto done;
-    if (pthread_rwlock_tryrdlock(&g_heap_map_lock)) goto done;
+    if (!size) goto done;
+    int held = g_heap_lease_depth > 0;
+    if (!held) {
+        if (!atomic_load_explicit(&g_mem_ready, memory_order_acquire)) goto done;
+        if (pthread_rwlock_tryrdlock(&g_heap_map_lock)) goto done;
+    }
     uintptr_t base = (uintptr_t)g_heap;
     size_t current = atomic_load_explicit(&g_heap_cur, memory_order_relaxed);
     // 调用方持有完整可写且不重叠的目的；只在源权限租约仍持有时复制，不调用外部回调。
@@ -69,7 +85,7 @@ int dm_android_guest_heap_copy_owned(uintptr_t source, void *destination, size_t
     if (g_heap_leases_enabled && source >= base && size <= current && source - base <= current - size) {
         memcpy(destination, (const void *)source, size); copied = 1;
     }
-    pthread_rwlock_unlock(&g_heap_map_lock);
+    if (!held) pthread_rwlock_unlock(&g_heap_map_lock);
 done:
     errno = saved_errno; return copied;
 }

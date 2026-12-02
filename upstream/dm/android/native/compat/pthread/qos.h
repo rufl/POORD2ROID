@@ -8,6 +8,8 @@ typedef unsigned qos_class_t;
 enum { QOS_CLASS_UNSPECIFIED = 0, QOS_CLASS_USER_INTERACTIVE = 0x21, QOS_CLASS_USER_INITIATED = 0x19, QOS_CLASS_UTILITY = 0x11, QOS_CLASS_BACKGROUND = 0x9 };
 static inline int pthread_set_qos_class_self_np(qos_class_t qos, int relative) {
     (void)relative;
+    if (qos == QOS_CLASS_USER_INTERACTIVE) return setpriority(PRIO_PROCESS, gettid(), -8);
+    if (qos == QOS_CLASS_USER_INITIATED) return setpriority(PRIO_PROCESS, gettid(), -4);
     if (qos == QOS_CLASS_UTILITY || qos == QOS_CLASS_BACKGROUND) return setpriority(PRIO_PROCESS, gettid(), qos == QOS_CLASS_BACKGROUND ? 10 : 5);
     return 0;
 }

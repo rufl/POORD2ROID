@@ -12,11 +12,101 @@ typedef struct graphics_command_state {
     VkBuffer vertices[16],index;
     VkDeviceSize offsets[16],index_offset;
     VkIndexType index_type;
+    // Extended dynamic state caches (VK_EXT_extended_dynamic_state{,2} + vertex_input_dynamic_state).
+    VkCullModeFlags cull_mode;
+    VkFrontFace front_face;
+    VkPrimitiveTopology prim_topology;
+    VkBool32 depth_test, depth_write, stencil_test, depth_bias_enable;
+    VkCompareOp depth_compare;
+    ds_st stencil_ops;
+    uint32_t vinput_nbind, vinput_nattr;
+    VkVertexInputBindingDescription2EXT vinput_binds[16];
+    VkVertexInputAttributeDescription2EXT vinput_attrs[16];
     uint32_t valid;
+    uint32_t ext_valid;
 } graphics_command_state;
 static graphics_command_state graphics_commands;
 static uint64_t graphics_command_emitted,graphics_command_reused;
 static void graphics_command_reset(void) {memset(&graphics_commands,0,sizeof graphics_commands);}
+static void graphics_command_apply_ext(VkPrimitiveTopology prim, const poly_st *poly, const ds_st *ds,
+    const VkVertexInputBindingDescription2EXT *vbinds, uint32_t nvbinds,
+    const VkVertexInputAttributeDescription2EXT *vattrs, uint32_t nvattrs) {
+    graphics_command_state *last = &graphics_commands;
+    if (gpu_ext.extended_dynamic_state) {
+        VkCullModeFlags cull = poly->cull;
+        VkFrontFace front = poly->front ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+        VkBool32 dt = ds->dt ? VK_TRUE : VK_FALSE;
+        VkBool32 dw = ds->dw ? VK_TRUE : VK_FALSE;
+        VkCompareOp df = ds->df ? (VkCompareOp)(ds->df - 1) : VK_COMPARE_OP_ALWAYS;
+        VkBool32 st = ds->st ? VK_TRUE : VK_FALSE;
+        if (!(last->ext_valid & 1u) || last->cull_mode != cull) {
+            gpu_ext.cmd_set_cull_mode(command, cull); last->cull_mode = cull; graphics_command_emitted++;
+        } else graphics_command_reused++;
+        if (!(last->ext_valid & 2u) || last->front_face != front) {
+            gpu_ext.cmd_set_front_face(command, front); last->front_face = front; graphics_command_emitted++;
+        } else graphics_command_reused++;
+        if (!(last->ext_valid & 4u) || last->prim_topology != prim) {
+            gpu_ext.cmd_set_primitive_topology(command, prim); last->prim_topology = prim; graphics_command_emitted++;
+        } else graphics_command_reused++;
+        if (!(last->ext_valid & 8u) || last->depth_test != dt) {
+            gpu_ext.cmd_set_depth_test_enable(command, dt); last->depth_test = dt; graphics_command_emitted++;
+        } else graphics_command_reused++;
+        if (!(last->ext_valid & 16u) || last->depth_write != dw) {
+            gpu_ext.cmd_set_depth_write_enable(command, dw); last->depth_write = dw; graphics_command_emitted++;
+        } else graphics_command_reused++;
+        if (!(last->ext_valid & 32u) || last->depth_compare != df) {
+            gpu_ext.cmd_set_depth_compare_op(command, df); last->depth_compare = df; graphics_command_emitted++;
+        } else graphics_command_reused++;
+        if (!(last->ext_valid & 64u) || last->stencil_test != st) {
+            gpu_ext.cmd_set_stencil_test_enable(command, st); last->stencil_test = st; graphics_command_emitted++;
+        } else graphics_command_reused++;
+        if (!(last->ext_valid & 128u) ||
+            last->stencil_ops.fail_f != ds->fail_f || last->stencil_ops.zpass_f != ds->zpass_f ||
+            last->stencil_ops.zfail_f != ds->zfail_f || last->stencil_ops.sf_f != ds->sf_f) {
+            gpu_ext.cmd_set_stencil_op(command, VK_STENCIL_FACE_FRONT_BIT,
+                ds->fail_f ? (VkStencilOp)(ds->fail_f - 1) : VK_STENCIL_OP_KEEP,
+                ds->zpass_f ? (VkStencilOp)(ds->zpass_f - 1) : VK_STENCIL_OP_KEEP,
+                ds->zfail_f ? (VkStencilOp)(ds->zfail_f - 1) : VK_STENCIL_OP_KEEP,
+                ds->sf_f ? (VkCompareOp)(ds->sf_f - 1) : VK_COMPARE_OP_ALWAYS);
+            last->stencil_ops.fail_f = ds->fail_f; last->stencil_ops.zpass_f = ds->zpass_f;
+            last->stencil_ops.zfail_f = ds->zfail_f; last->stencil_ops.sf_f = ds->sf_f;
+            graphics_command_emitted++;
+        } else graphics_command_reused++;
+        if (!(last->ext_valid & 256u) ||
+            last->stencil_ops.fail_b != ds->fail_b || last->stencil_ops.zpass_b != ds->zpass_b ||
+            last->stencil_ops.zfail_b != ds->zfail_b || last->stencil_ops.sf_b != ds->sf_b) {
+            gpu_ext.cmd_set_stencil_op(command, VK_STENCIL_FACE_BACK_BIT,
+                ds->fail_b ? (VkStencilOp)(ds->fail_b - 1) : VK_STENCIL_OP_KEEP,
+                ds->zpass_b ? (VkStencilOp)(ds->zpass_b - 1) : VK_STENCIL_OP_KEEP,
+                ds->zfail_b ? (VkStencilOp)(ds->zfail_b - 1) : VK_STENCIL_OP_KEEP,
+                ds->sf_b ? (VkCompareOp)(ds->sf_b - 1) : VK_COMPARE_OP_ALWAYS);
+            last->stencil_ops.fail_b = ds->fail_b; last->stencil_ops.zpass_b = ds->zpass_b;
+            last->stencil_ops.zfail_b = ds->zfail_b; last->stencil_ops.sf_b = ds->sf_b;
+            graphics_command_emitted++;
+        } else graphics_command_reused++;
+        last->ext_valid |= 511u;
+    }
+    if (gpu_ext.extended_dynamic_state2) {
+        VkBool32 db = poly->offset_en ? VK_TRUE : VK_FALSE;
+        if (!(last->ext_valid & 512u) || last->depth_bias_enable != db) {
+            gpu_ext.cmd_set_depth_bias_enable(command, db); last->depth_bias_enable = db; graphics_command_emitted++;
+        } else graphics_command_reused++;
+        last->ext_valid |= 512u;
+    }
+    if (gpu_ext.vertex_input_dynamic_state) {
+        int changed = !(last->ext_valid & 1024u) || last->vinput_nbind != nvbinds || last->vinput_nattr != nvattrs ||
+            (nvbinds && memcmp(last->vinput_binds, vbinds, nvbinds * sizeof *vbinds)) ||
+            (nvattrs && memcmp(last->vinput_attrs, vattrs, nvattrs * sizeof *vattrs));
+        if (changed) {
+            gpu_ext.cmd_set_vertex_input(command, nvbinds, vbinds, nvattrs, vattrs);
+            last->vinput_nbind = nvbinds; last->vinput_nattr = nvattrs;
+            if (nvbinds) memcpy(last->vinput_binds, vbinds, nvbinds * sizeof *vbinds);
+            if (nvattrs) memcpy(last->vinput_attrs, vattrs, nvattrs * sizeof *vattrs);
+            graphics_command_emitted++;
+        } else graphics_command_reused++;
+        last->ext_valid |= 1024u;
+    }
+}
 static void graphics_command_apply(VkPipeline pipeline,VkPipelineLayout layout,const VkDescriptorSet sets[2],
     const uint32_t *dynamic_offsets,unsigned dynamic_count,
     const VkViewport *viewport,const VkRect2D *scissor,const float blend[4],float units,float factor,const VkStencilOpState faces[2]) {

@@ -18,6 +18,7 @@
 #include "startup_gate.h"
 #include "touch_overlay_migration.h"
 #include "ui_gesture.h"
+#include "cpu_affinity.h"
 #include <android/native_activity.h>
 #include <android/native_window.h>
 #include <android/window.h>
@@ -161,6 +162,7 @@ __attribute__((visibility("default"))) void Java_org_d2r_android_port_D2RActivit
     }pthread_mutex_unlock(&text_request.lock);
 }
 static void *progress_watch(void *argument) {
+    dm_android_pin_little_cores("debug-watch");
     game_app *s=argument;ANativeActivity *a=s->activity;JNIEnv *env=NULL;if((*a->vm)->AttachCurrentThread(a->vm,&env,NULL)!=JNI_OK)return NULL;
     jclass klass=(*env)->GetObjectClass(env,a->clazz);jmethodID method=(*env)->GetMethodID(env,klass,"updateDebug","(Ljava/lang/String;)V");
     if(!method){(*env)->ExceptionDescribe(env);(*env)->ExceptionClear(env);(*a->vm)->DetachCurrentThread(a->vm);return NULL;}
@@ -412,7 +414,7 @@ static void *boot(void *argument) {
     // Immediately record the environment after the settings apply, to confirm DM_GAME_RES really got through;
     // otherwise the only symptom is "unset" on the game side.
     LOG("[android] 环境核对 DM_OPMODE=%s DM_GAME_RES=%s DM_DEBUG_OVERLAY=%s",getenv("DM_OPMODE")?getenv("DM_OPMODE"):"(未设)",getenv("DM_GAME_RES")?getenv("DM_GAME_RES"):"(未设)",getenv("DM_DEBUG_OVERLAY")?getenv("DM_DEBUG_OVERLAY"):"(未设)");
-    setenv("DM_TACT_PREFETCH","0",1);
+    if(!getenv("DM_TACT_PREFETCH"))setenv("DM_TACT_PREFETCH","0",0);
     // 启动时间线/UI消息流/客体调试输出默认关闭，避免每帧与每次IO产生额外计时与写日志开销；
     // 仅在 launch-settings.conf diagnostics=1 或 DM_PORT_DIAG=1 时打开。
     // Keep boot timeline / UI message dump / guest debug output off by default to avoid per-call clock/log overhead;
@@ -446,7 +448,8 @@ static void *boot(void *argument) {
       dm_hud_exp_load(); dm_vault_load(); dm_bright_load(); }
     char *args[]={"dmhost-android",metadata,"main","sdk","subsdk0",NULL};int dm_main(int,char**);dm_main(5,args);ANativeActivity_finish(s->activity);return NULL;
 }
-void front_run(void (*guest)(void)) {void mtl_init(void);mtl_init();game_app *s=application;if(!pthread_create(&s->debug_thread,NULL,progress_watch,s))s->debug_started=1;guest();}
+void dm_android_pin_guest_thread(void) { dm_android_pin_big_cores("guest"); }
+void front_run(void (*guest)(void)) {void mtl_init(void);mtl_init();dm_android_pin_big_cores("guest-main");game_app *s=application;if(!pthread_create(&s->debug_thread,NULL,progress_watch,s))s->debug_started=1;guest();}
 void *front_metal_layer(void) {if(!application)return NULL;pthread_mutex_lock(&application->lock);ANativeWindow *w=application->window;pthread_mutex_unlock(&application->lock);return w;}
 // 出图分辨率。与 Mac（front_mac.m）和 iOS（front_ios.m）同一语义：DM_GAME_RES=宽x高 覆盖主机档，
 // 掌机档按 720/900 = 0.8 同比缩放；没有该变量时保持原版 16:9 常数（1600x900 / 1280x720），行为不变。
@@ -775,6 +778,13 @@ __attribute__((visibility("default"))) void Java_org_d2r_android_port_D2RActivit
 }
 __attribute__((visibility("default"))) void Java_org_d2r_android_port_D2RActivity_setAutoBounds(JNIEnv *env,jclass klass,jint min_pct,jint max_pct) {
     (void)env;(void)klass;dm_3d_scale_set_auto_bounds((int)min_pct,(int)max_pct);
+}
+extern void dm_android_set_thermal_status(int status);
+#pragma weak dm_android_set_thermal_status
+__attribute__((visibility("default"))) void Java_org_d2r_android_port_D2RActivity_onThermalStatus(JNIEnv *env,jclass klass,jint status) {
+    (void)env;(void)klass;
+    dm_android_set_thermal_moderate(status >= 3);
+    if(dm_android_set_thermal_status)dm_android_set_thermal_status((int)status);
 }
 __attribute__((visibility("default"))) jintArray Java_org_d2r_android_port_D2RActivity_getRenderReadout(JNIEnv *env,jclass klass) {
     (void)klass;
@@ -1116,6 +1126,7 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
         {"setOverlayEnabled","(Z)V",(void*)Java_org_d2r_android_port_D2RActivity_setOverlayEnabled},
         {"setQualityPreset","(I)V",(void*)Java_org_d2r_android_port_D2RActivity_setQualityPreset},
         {"setAutoBounds","(II)V",(void*)Java_org_d2r_android_port_D2RActivity_setAutoBounds},
+        {"onThermalStatus","(I)V",(void*)Java_org_d2r_android_port_D2RActivity_onThermalStatus},
         {"getRenderReadout","()[I",(void*)Java_org_d2r_android_port_D2RActivity_getRenderReadout},
         {"setPresentHz","(I)V",(void*)Java_org_d2r_android_port_D2RActivity_setPresentHz},
         {"trimGpuBuffers","()V",(void*)Java_org_d2r_android_port_D2RActivity_trimGpuBuffers},

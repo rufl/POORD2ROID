@@ -85,6 +85,7 @@ static void pipeline_disk_save(void) {
 }
 static void *pipeline_disk_main(void *unused) {
     (void)unused;pthread_setname_np(pthread_self(),"D2R PSO cache");
+    dm_android_pin_little_cores("pso-cache");
     pthread_mutex_lock(&pipeline_disk_mutex);
     for(;;){
         while(!pipeline_disk_requested&&!pipeline_disk_stop)pthread_cond_wait(&pipeline_disk_condition,&pipeline_disk_mutex);

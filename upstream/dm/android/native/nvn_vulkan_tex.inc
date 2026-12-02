@@ -5,9 +5,12 @@ typedef struct image_entry {
     VkFormat format; VkImageAspectFlags aspect; uint64_t stamp; int populated;
     uint64_t source_stamp,source_hash,source_seen;int source_valid,source_tracked;
     VkPipelineStageFlags last_stage;VkAccessFlags last_access;int gpu_written;
-    VkImageLayout layout;   // 当前布局：采样侧用 SHADER_READ_ONLY_OPTIMAL，其余保持 GENERAL
-    int attachment_seen;    // 做过渲染附件的图永远留在 GENERAL（通道的 initialLayout 是 GENERAL）
+    VkImageLayout layout;   // 当前布局：按真实用途使用最优布局，仅 storage/feedback 留 GENERAL
+    VkImageUsageFlags usage;
+    VkImageViewType default_view_type;
+    int attachment_seen;    // 做过渲染附件的图（optimal_rt_layout=1 时仍可转最优附件/只读布局以启用 AFBC）
     int storage_seen;       // 做过 storage image 的图永远留在 GENERAL（storage descriptor 要求 GENERAL）
+    int has_storage_usage;  // VkImage 创建时是否带 VK_IMAGE_USAGE_STORAGE_BIT
     int pending_clear_color,pending_clear_depth;
     VkClearColorValue pending_color_value;
     VkImageSubresourceRange pending_color_range;
@@ -28,6 +31,69 @@ static texture_descriptor *texture_descriptors;
 static sampler_descriptor *sampler_descriptors;
 static int texture_capacity, sampler_capacity;
 static pthread_mutex_t descriptor_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint64_t descriptor_generation;
+enum { DESC_DIRTY_RING = 64 };
+static int dirty_tex_ids[DESC_DIRTY_RING], dirty_samp_ids[DESC_DIRTY_RING];
+static unsigned dirty_tex_count, dirty_samp_count;
+static int dirty_tex_overflow, dirty_samp_overflow;
+// Recording-thread mirror (accessed strictly under queue_lock, zero mutex on hot path).
+typedef struct local_tex_desc { texture_descriptor desc; image_entry *cached_image; } local_tex_desc;
+static local_tex_desc *local_tex_descs;
+static sampler_descriptor *local_samp_descs;
+static int local_tex_cap, local_samp_cap;
+static uint64_t local_desc_gen;
+static void descriptor_sync_local(void) {
+    uint64_t gen = atomic_load_explicit(&descriptor_generation, memory_order_acquire);
+    if (LIKELY(gen == local_desc_gen)) return;
+    pthread_mutex_lock(&descriptor_lock);
+    gen = atomic_load_explicit(&descriptor_generation, memory_order_relaxed);
+    if (texture_capacity > local_tex_cap) {
+        local_tex_desc *n = realloc(local_tex_descs, (size_t)texture_capacity * sizeof *n);
+        if (!n) die("Vulkan local texture descriptor mirror allocation");
+        memset(n + local_tex_cap, 0, (size_t)(texture_capacity - local_tex_cap) * sizeof *n);
+        local_tex_descs = n; local_tex_cap = texture_capacity;
+        dirty_tex_overflow = 1;
+    }
+    if (sampler_capacity > local_samp_cap) {
+        sampler_descriptor *n = realloc(local_samp_descs, (size_t)sampler_capacity * sizeof *n);
+        if (!n) die("Vulkan local sampler descriptor mirror allocation");
+        memset(n + local_samp_cap, 0, (size_t)(sampler_capacity - local_samp_cap) * sizeof *n);
+        local_samp_descs = n; local_samp_cap = sampler_capacity;
+        dirty_samp_overflow = 1;
+    }
+    if (dirty_tex_overflow) {
+        for (int i = 0; i < texture_capacity; i++) {
+            local_tex_descs[i].desc = texture_descriptors[i];
+            local_tex_descs[i].cached_image = NULL;
+        }
+        dirty_tex_overflow = 0; dirty_tex_count = 0;
+    } else {
+        for (unsigned i = 0; i < dirty_tex_count; i++) {
+            int id = dirty_tex_ids[i];
+            if (id >= 0 && id < local_tex_cap) {
+                local_tex_descs[id].desc = texture_descriptors[id];
+                local_tex_descs[id].cached_image = NULL;
+            }
+        }
+        dirty_tex_count = 0;
+    }
+    if (dirty_samp_overflow) {
+        if (sampler_capacity) memcpy(local_samp_descs, sampler_descriptors, (size_t)sampler_capacity * sizeof *local_samp_descs);
+        dirty_samp_overflow = 0; dirty_samp_count = 0;
+    } else {
+        for (unsigned i = 0; i < dirty_samp_count; i++) {
+            int id = dirty_samp_ids[i];
+            if (id >= 0 && id < local_samp_cap) local_samp_descs[id] = sampler_descriptors[id];
+        }
+        dirty_samp_count = 0;
+    }
+    local_desc_gen = gen;
+    pthread_mutex_unlock(&descriptor_lock);
+}
+static void local_tex_invalidate_image(const image_entry *e) {
+    for (int i = 0; i < local_tex_cap; i++)
+        if (local_tex_descs[i].cached_image == e) local_tex_descs[i].cached_image = NULL;
+}
 static uint64_t texture_uploads, render_passes, draw_count;
 static _Atomic uint64_t bc_decode_jobs,bc_decode_input_bytes,bc_decode_output_bytes,bc_decode_wall_ns;
 static _Atomic uint64_t bc_gpu_decode_jobs,bc_gpu_decode_input_bytes,bc_gpu_decode_output_bytes,bc_gpu_decode_record_ns;
@@ -123,20 +189,82 @@ static VkFormat vk_format(int format) {
 // writable, transfer and attachment images stay in GENERAL. Switch: read_only_layout 1 in perf.conf (default 0).
 static int image_read_only_enabled(void) {
     static int value=-1;
-    if(value<0){
+    if(UNLIKELY(value<0)){
         const char *env=getenv("DM_VK_READ_ONLY_LAYOUT");
         value=env&&*env?(strcmp(env,"0")!=0):(perf_config_int("read_only_layout",1)!=0);
         LOG("[vulkan] sampled image layout=%s",value?"SHADER_READ_ONLY_OPTIMAL":"GENERAL");
     }
     return value;
 }
+static int image_optimal_rt_enabled(void) {
+    static int value=-1;
+    if(UNLIKELY(value<0)){
+        const char *env=getenv("DM_VK_OPTIMAL_RT_LAYOUT");
+        value=env&&*env?(strcmp(env,"0")!=0):(perf_config_int("optimal_rt_layout",1)!=0);
+        LOG("[vulkan] optimal_rt_layout=%d (AFBC-compatible attachment/read-only/transfer layouts)",value);
+    }
+    return value;
+}
+static int image_lazy_storage_enabled(void) {
+    static int value=-1;
+    if(UNLIKELY(value<0)){
+        const char *env=getenv("DM_VK_LAZY_STORAGE_IMAGE");
+        value=env&&*env?(strcmp(env,"0")!=0):(perf_config_int("lazy_storage_image",1)!=0);
+        LOG("[vulkan] lazy_storage_image=%d (omit STORAGE_BIT until storage use to preserve AFBC)",value);
+    }
+    return value;
+}
+enum { STORAGE_SERIAL_CAP = 1024 };
+static uint64_t storage_promoted_serials[STORAGE_SERIAL_CAP];
+static int storage_serial_known(uint64_t serial) {
+    if(!serial)return 0;
+    unsigned mask=STORAGE_SERIAL_CAP-1,at=(unsigned)(serial^(serial>>17))&mask;
+    for(unsigned i=0;i<STORAGE_SERIAL_CAP;i++){
+        uint64_t v=storage_promoted_serials[(at+i)&mask];
+        if(!v)return 0;
+        if(v==serial)return 1;
+    }
+    return 0;
+}
+static void storage_serial_add(uint64_t serial) {
+    if(!serial)return;
+    unsigned mask=STORAGE_SERIAL_CAP-1,at=(unsigned)(serial^(serial>>17))&mask;
+    for(unsigned i=0;i<STORAGE_SERIAL_CAP;i++){
+        uint64_t *slot=&storage_promoted_serials[(at+i)&mask];
+        if(*slot==serial)return;
+        if(!*slot){*slot=serial;return;}
+    }
+}
+static image_entry *current_draw_rts[9];
+static uint8_t current_draw_rt_feedback[9];
+static unsigned current_draw_rt_count;
+static int image_current_draw_rt_index(const image_entry *e) {
+    for(unsigned i=0;i<current_draw_rt_count;i++)if(current_draw_rts[i]==e)return (int)i;
+    return -1;
+}
 static int image_wants_read_only(const image_entry *e,VkAccessFlags access) {
     if(!image_read_only_enabled())return 0;
-    if(e->attachment_seen||e->storage_seen)return 0;
+    if(e->storage_seen)return 0;
+    if(!image_optimal_rt_enabled()&&e->attachment_seen)return 0;
+    if(image_current_draw_rt_index(e)>=0)return 0;
     if(access&(VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT|VK_ACCESS_HOST_WRITE_BIT|VK_ACCESS_MEMORY_WRITE_BIT))return 0;
-    if(access&VK_ACCESS_TRANSFER_READ_BIT)return 0;   // 传输读要求 GENERAL
-    if(!(access&VK_ACCESS_SHADER_READ_BIT))return 0; // 只有着色器读才用只读快路径
+    if(access&VK_ACCESS_TRANSFER_READ_BIT)return 0;
+    if(!(access&VK_ACCESS_SHADER_READ_BIT))return 0;
     return 1;
+}
+static VkImageLayout image_choose_layout(const image_entry *e,VkAccessFlags access) {
+    if(e->storage_seen||graphics_image_is_attachment(e))return VK_IMAGE_LAYOUT_GENERAL;
+    if(image_current_draw_rt_index(e)>=0)return VK_IMAGE_LAYOUT_GENERAL;
+    if(image_wants_read_only(e,access))return VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    if(image_optimal_rt_enabled()){
+        if(access==VK_ACCESS_TRANSFER_WRITE_BIT)return VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        if(access==VK_ACCESS_TRANSFER_READ_BIT)return VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    }
+    return VK_IMAGE_LAYOUT_GENERAL;
+}
+static VkImageLayout image_attachment_layout(const image_entry *e,int is_depth,int feedback) {
+    if(!image_optimal_rt_enabled()||e->storage_seen||feedback)return VK_IMAGE_LAYOUT_GENERAL;
+    return is_depth?VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 }
 static void image_access(image_entry *e,VkPipelineStageFlags stage,VkAccessFlags access);
 static image_entry *pending_clear_images[64];
@@ -154,12 +282,12 @@ static void image_pending_clear_track(image_entry *e) {
         if(oldest->pending_clear_color){
             VkClearColorValue color=oldest->pending_color_value;VkImageSubresourceRange range=oldest->pending_color_range;
             oldest->pending_clear_color=0;image_access(oldest,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
-            vkCmdClearColorImage(command,oldest->image,VK_IMAGE_LAYOUT_GENERAL,&color,1,&range);
+            vkCmdClearColorImage(command,oldest->image,oldest->layout,&color,1,&range);
         }
         if(oldest->pending_clear_depth){
             VkClearDepthStencilValue depth=oldest->pending_depth_value;VkImageSubresourceRange range=oldest->pending_depth_range;
             oldest->pending_clear_depth=0;image_access(oldest,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
-            vkCmdClearDepthStencilImage(command,oldest->image,VK_IMAGE_LAYOUT_GENERAL,&depth,1,&range);
+            vkCmdClearDepthStencilImage(command,oldest->image,oldest->layout,&depth,1,&range);
         }
     }
     pending_clear_images[pending_clear_count++]=e;
@@ -173,11 +301,11 @@ static void image_flush_pending_clear(image_entry *e) {
     image_pending_clear_forget(e);
     if(had_color){
         image_access(e,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
-        vkCmdClearColorImage(command,e->image,VK_IMAGE_LAYOUT_GENERAL,&color,1,&color_range);
+        vkCmdClearColorImage(command,e->image,e->layout,&color,1,&color_range);
     }
     if(had_depth){
         image_access(e,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
-        vkCmdClearDepthStencilImage(command,e->image,VK_IMAGE_LAYOUT_GENERAL,&depth,1,&depth_range);
+        vkCmdClearDepthStencilImage(command,e->image,e->layout,&depth,1,&depth_range);
     }
 }
 static void image_flush_all_pending_clears(void) {
@@ -185,11 +313,12 @@ static void image_flush_all_pending_clears(void) {
 }
 static void image_access(image_entry *e,VkPipelineStageFlags stage,VkAccessFlags access) {
     if(e->pending_clear_color||e->pending_clear_depth)image_flush_pending_clear(e);
+    int rt_idx=image_current_draw_rt_index(e);
+    if(rt_idx>=0)current_draw_rt_feedback[rt_idx]=1;
     VkAccessFlags writes=VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT|VK_ACCESS_HOST_WRITE_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
     if(graphics_image_is_attachment(e)&&stage==e->last_stage&&access==e->last_access&&(access&(VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)))return;
     if(access&(VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT))e->attachment_seen=1;
-    VkImageLayout want=image_wants_read_only(e,access)?VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:VK_IMAGE_LAYOUT_GENERAL;
-    if(graphics_image_is_attachment(e))want=VK_IMAGE_LAYOUT_GENERAL;
+    VkImageLayout want=image_choose_layout(e,access);
     int hazard=e->last_access&&((e->last_access|access)&writes);
     int relayout=want!=e->layout;
     if(hazard||relayout){
@@ -199,7 +328,7 @@ static void image_access(image_entry *e,VkPipelineStageFlags stage,VkAccessFlags
         e->last_stage=stage;e->last_access=access;e->layout=want;
     }else{e->last_stage|=stage;e->last_access|=access;}
 }
-static void image_access_attachments_batch(unsigned count,image_entry *const *images,unsigned depth_index) {
+static void image_access_attachments_batch(unsigned count,image_entry *const *images,const VkImageLayout *layouts,unsigned depth_index) {
     VkAccessFlags writes=VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT|VK_ACCESS_HOST_WRITE_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
     VkImageMemoryBarrier barriers[9];unsigned nb=0;
     VkPipelineStageFlags src_stages=0,dst_stages=0;
@@ -210,13 +339,14 @@ static void image_access_attachments_batch(unsigned count,image_entry *const *im
         if(duplicate)continue;
         VkPipelineStageFlags stage=i==depth_index?(VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT):VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         VkAccessFlags access=i==depth_index?(VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT):(VK_ACCESS_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+        VkImageLayout want=layouts[i];
         e->attachment_seen=1;
         int hazard=e->last_access&&((e->last_access|access)&writes);
-        int relayout=e->layout!=VK_IMAGE_LAYOUT_GENERAL;
+        int relayout=e->layout!=want;
         if(hazard||relayout){
-            barriers[nb++]=(VkImageMemoryBarrier){.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,.srcAccessMask=e->last_access,.dstAccessMask=access,.oldLayout=e->layout,.newLayout=VK_IMAGE_LAYOUT_GENERAL,.srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.image=e->image,.subresourceRange={e->aspect,0,e->texture.d.levels,0,e->texture.L.layers}};
+            barriers[nb++]=(VkImageMemoryBarrier){.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,.srcAccessMask=e->last_access,.dstAccessMask=access,.oldLayout=e->layout,.newLayout=want,.srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.image=e->image,.subresourceRange={e->aspect,0,e->texture.d.levels,0,e->texture.L.layers}};
             src_stages|=e->last_stage?e->last_stage:VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;dst_stages|=stage;
-            e->last_stage=stage;e->last_access=access;e->layout=VK_IMAGE_LAYOUT_GENERAL;
+            e->last_stage=stage;e->last_access=access;e->layout=want;
         }else{e->last_stage|=stage;e->last_access|=access;}
     }
     if(nb){
@@ -251,7 +381,9 @@ static image_entry *image_get(const tex_t *t) {
     VkImageUsageFlags usage=VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT;
     if(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)usage|=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     if(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)usage|=VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-    if(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)usage|=VK_IMAGE_USAGE_STORAGE_BIT;
+    int want_storage=(!image_lazy_storage_enabled()||storage_serial_known(t->serial))&&(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
+    if(want_storage){usage|=VK_IMAGE_USAGE_STORAGE_BIT;e->has_storage_usage=1;}
+    e->usage=usage;
     int is3d=t->d.target==NVN_TEXTURE_TARGET_3D,is1d=t->d.target==NVN_TEXTURE_TARGET_1D||t->d.target==NVN_TEXTURE_TARGET_1D_ARRAY;
     VkImageCreateInfo ci={.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,.imageType=is3d?VK_IMAGE_TYPE_3D:is1d?VK_IMAGE_TYPE_1D:VK_IMAGE_TYPE_2D,.format=e->format,.extent={t->d.width,is1d?1:t->d.height,is3d?t->d.depth:1},.mipLevels=t->d.levels,.arrayLayers=t->L.layers,.samples=VK_SAMPLE_COUNT_1_BIT,.tiling=VK_IMAGE_TILING_OPTIMAL,.usage=usage,.sharingMode=VK_SHARING_MODE_EXCLUSIVE};
     if(t->d.target==NVN_TEXTURE_TARGET_CUBEMAP||t->d.target==NVN_TEXTURE_TARGET_CUBEMAP_ARRAY)ci.flags=VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
@@ -261,16 +393,99 @@ static image_entry *image_get(const tex_t *t) {
     VK_CHECK(vkAllocateMemory(device,&mi,NULL,&e->memory));VK_CHECK(vkBindImageMemory(device,e->image,e->memory,0));
     VkImageViewType view= is3d?VK_IMAGE_VIEW_TYPE_3D:is1d?(t->L.layers>1?VK_IMAGE_VIEW_TYPE_1D_ARRAY:VK_IMAGE_VIEW_TYPE_1D):(t->L.layers>1?VK_IMAGE_VIEW_TYPE_2D_ARRAY:VK_IMAGE_VIEW_TYPE_2D);
     if(ci.flags) view=t->d.target==NVN_TEXTURE_TARGET_CUBEMAP?VK_IMAGE_VIEW_TYPE_CUBE:VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+    e->default_view_type=view;
     VkImageViewCreateInfo vi={.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,.image=e->image,.viewType=view,.format=e->format,.subresourceRange={e->aspect,0,t->d.levels,0,t->L.layers}};
     VK_CHECK(vkCreateImageView(device,&vi,NULL,&e->view));
-    VkImageMemoryBarrier b={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,.oldLayout=VK_IMAGE_LAYOUT_UNDEFINED,.newLayout=VK_IMAGE_LAYOUT_GENERAL,.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT,.srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.image=e->image,.subresourceRange=vi.subresourceRange};
-    vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,NULL,0,NULL,1,&b);
-    e->next=image_list;image_list=e;e->hash_next=image_index[bucket];image_index[bucket]=e;e->layout=VK_IMAGE_LAYOUT_GENERAL;return e;
+    e->next=image_list;image_list=e;e->hash_next=image_index[bucket];image_index[bucket]=e;
+    if(image_optimal_rt_enabled()){e->layout=VK_IMAGE_LAYOUT_UNDEFINED;e->last_stage=0;e->last_access=0;}
+    else{
+        VkImageMemoryBarrier b={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,.oldLayout=VK_IMAGE_LAYOUT_UNDEFINED,.newLayout=VK_IMAGE_LAYOUT_GENERAL,.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT,.srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.image=e->image,.subresourceRange=vi.subresourceRange};
+        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,NULL,0,NULL,1,&b);
+        e->layout=VK_IMAGE_LAYOUT_GENERAL;
+    }
+    return e;
+}
+static uint64_t image_storage_promotions;
+static void image_promote_storage(image_entry *e) {
+    e->storage_seen=1;
+    storage_serial_add(e->serial);
+    if(e->has_storage_usage)return;
+    VkFormatProperties fp;vkGetPhysicalDeviceFormatProperties(physical,e->format,&fp);
+    if(!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)){e->has_storage_usage=1;return;}
+    graphics_pass_end();
+    if(e->pending_clear_color||e->pending_clear_depth)image_flush_pending_clear(e);
+    const tex_t *t=&e->texture;
+    int is3d=t->d.target==NVN_TEXTURE_TARGET_3D,is1d=t->d.target==NVN_TEXTURE_TARGET_1D||t->d.target==NVN_TEXTURE_TARGET_1D_ARRAY;
+    VkImageUsageFlags usage=e->usage|VK_IMAGE_USAGE_STORAGE_BIT;
+    VkImageCreateInfo ci={.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,.imageType=is3d?VK_IMAGE_TYPE_3D:is1d?VK_IMAGE_TYPE_1D:VK_IMAGE_TYPE_2D,.format=e->format,.extent={t->d.width,is1d?1:t->d.height,is3d?t->d.depth:1},.mipLevels=t->d.levels,.arrayLayers=t->L.layers,.samples=VK_SAMPLE_COUNT_1_BIT,.tiling=VK_IMAGE_TILING_OPTIMAL,.usage=usage,.sharingMode=VK_SHARING_MODE_EXCLUSIVE};
+    if(t->d.target==NVN_TEXTURE_TARGET_CUBEMAP||t->d.target==NVN_TEXTURE_TARGET_CUBEMAP_ARRAY)ci.flags=VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+    VkImage new_image=VK_NULL_HANDLE;VkDeviceMemory new_memory=VK_NULL_HANDLE;VkImageView new_view=VK_NULL_HANDLE;
+    VK_CHECK(vkCreateImage(device,&ci,NULL,&new_image));
+    VkMemoryRequirements req;vkGetImageMemoryRequirements(device,new_image,&req);
+    uint32_t type=UINT32_MAX;for(uint32_t i=0;i<memory_properties.memoryTypeCount;i++)if((req.memoryTypeBits & (1u<<i)) && (memory_properties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)){type=i;break;}
+    if(type==UINT32_MAX)die("No Vulkan image memory for storage promotion");
+    VkMemoryAllocateInfo mi={.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,.allocationSize=req.size,.memoryTypeIndex=type};
+    VK_CHECK(vkAllocateMemory(device,&mi,NULL,&new_memory));VK_CHECK(vkBindImageMemory(device,new_image,new_memory,0));
+    VkImageSubresourceRange full_range={e->aspect,0,t->d.levels,0,t->L.layers};
+    VkImageViewCreateInfo vi={.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,.image=new_image,.viewType=e->default_view_type,.format=e->format,.subresourceRange=full_range};
+    VK_CHECK(vkCreateImageView(device,&vi,NULL,&new_view));
+    if(e->populated&&e->layout!=VK_IMAGE_LAYOUT_UNDEFINED){
+        VkImageMemoryBarrier pre[2]={
+            {.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,.srcAccessMask=e->last_access,.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT,.oldLayout=e->layout,.newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,.srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.image=e->image,.subresourceRange=full_range},
+            {.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,.srcAccessMask=0,.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,.oldLayout=VK_IMAGE_LAYOUT_UNDEFINED,.newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,.srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.image=new_image,.subresourceRange=full_range}
+        };
+        vkCmdPipelineBarrier(command,e->last_stage?e->last_stage:VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,NULL,0,NULL,2,pre);
+        for(unsigned level=0;level<t->d.levels;level++){
+            VkImageCopy region={
+                .srcSubresource={e->aspect,level,0,t->L.layers},
+                .dstSubresource={e->aspect,level,0,t->L.layers},
+                .extent={dimension(t->d.width,level),is1d?1:dimension(t->d.height,level),is3d?dimension(t->d.depth,level):1}
+            };
+            vkCmdCopyImage(command,e->image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,new_image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&region);
+        }
+        VkImageMemoryBarrier post={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,.newLayout=VK_IMAGE_LAYOUT_GENERAL,.srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.image=new_image,.subresourceRange=full_range};
+        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,0,0,NULL,0,NULL,1,&post);
+        e->last_stage=VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+        e->last_access=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
+        e->layout=VK_IMAGE_LAYOUT_GENERAL;
+    }else{
+        VkImageMemoryBarrier init_b={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,.srcAccessMask=0,.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,.oldLayout=VK_IMAGE_LAYOUT_UNDEFINED,.newLayout=VK_IMAGE_LAYOUT_GENERAL,.srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.image=new_image,.subresourceRange=full_range};
+        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,0,0,NULL,0,NULL,1,&init_b);
+        e->last_stage=VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+        e->last_access=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
+        e->layout=VK_IMAGE_LAYOUT_GENERAL;
+    }
+    graphics_cache_forget_image_deferred(e);
+    while(e->views){
+        cached_image_view *v=e->views;e->views=v->next;
+        if(recording)post_new(3)->image_view=v->view;else vkDestroyImageView(device,v->view,NULL);
+        free(v);
+    }
+    if(recording){
+        post_op *ret=post_new(3);ret->image_view=e->view;ret->image=e->image;ret->memory=e->memory;
+    }else{
+        vkDestroyImageView(device,e->view,NULL);vkDestroyImage(device,e->image,NULL);vkFreeMemory(device,e->memory,NULL);
+    }
+    e->image=new_image;e->memory=new_memory;e->view=new_view;e->usage=usage;e->has_storage_usage=1;
+    image_storage_promotions++;
+    if(image_storage_promotions<=16)LOG("[vulkan-afbc] promoted storage image #%llu serial=%llu %ux%u format=%#x",(unsigned long long)image_storage_promotions,(unsigned long long)e->serial,t->d.width,t->d.height,t->d.format);
 }
 // GPU 内容与 packaged CPU 源是两条独立版本；GPU 写不能把后来的 CPU 脏写永久屏蔽。
 // Track GPU contents separately from packaged CPU sources; GPU writes must not suppress subsequent real CPU changes.
 static uint64_t image_source_hash(const uint8_t *source,uint64_t size) {
-    uint64_t hash=14695981039346656037ull;for(uint64_t i=0;i<size;i++)hash=(hash^source[i])*1099511628211ull;return hash;
+#if defined(__ARM_FEATURE_CRC32)
+    uint32_t crc1=0xffffffffu,crc2=0x9e3779b9u;
+    uint64_t i=0;
+    for(;i+8<=size;i+=8){uint64_t w;memcpy(&w,source+i,8);crc1=__builtin_arm_crc32cd(crc1,w);crc2=__builtin_arm_crc32d(crc2,w);}
+    for(;i<size;i++){crc1=__builtin_arm_crc32cb(crc1,source[i]);crc2=__builtin_arm_crc32b(crc2,source[i]);}
+    return ((uint64_t)crc1<<32)|crc2;
+#else
+    uint64_t hash=14695981039346656037ull;
+    uint64_t i=0;
+    for(;i+8<=size;i+=8){uint64_t w;memcpy(&w,source+i,8);hash=(hash^w)*1099511628211ull;}
+    for(;i<size;i++)hash=(hash^source[i])*1099511628211ull;
+    return hash;
+#endif
 }
 static void image_source_baseline(image_entry *e,const uint8_t *source,uint64_t stamp) {
     const tex_t *t=&e->texture;if(!t->has_layout||!t->mem)return;
@@ -370,7 +585,7 @@ static void image_upload(image_entry *e) {
         VkBufferImageCopy r={.bufferOffset=gpu_planned?gpu_plan.output_offset:0,
             .bufferRowLength=gpu_planned?(uint32_t)(upload_pitch/unpacked_bpp):0,.bufferImageHeight=gpu_planned?h:0,
             .imageSubresource={e->aspect,level,layer,1},.imageExtent={w,h,d}};
-        vkCmdCopyBufferToImage(command,p->source.buffer,e->image,VK_IMAGE_LAYOUT_GENERAL,1,&r);
+        vkCmdCopyBufferToImage(command,p->source.buffer,e->image,e->layout,1,&r);
     }
     if(e->gpu_written){image_gpu_overwrites++;if(image_gpu_overwrites<=6||!(image_gpu_overwrites%64))LOG("[vulkan-upload] 覆盖 GPU 已渲染内容 serial=%llu %ux%u format=%#x bytes=%llu 第 %llu 次（客体内存里没有 GPU 那次渲染的结果）",(unsigned long long)t->serial,t->d.width,t->d.height,t->d.format,(unsigned long long)t->L.size,(unsigned long long)image_gpu_overwrites);}
     image_source_baseline(e,storage,stamp);free(shadow);e->populated=1;e->stamp=stamp;texture_uploads++;
@@ -392,7 +607,7 @@ static void clear_color(const p_clear_color *c) {
         e->pending_clear_color=1;e->pending_color_value=color;e->pending_color_range=r;
         image_pending_clear_track(e);image_gpu_written(e);e->attachment_seen=1;return;
     }
-    image_access(e,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);vkCmdClearColorImage(command,e->image,VK_IMAGE_LAYOUT_GENERAL,&color,1,&r);image_gpu_written(e);
+    image_access(e,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);vkCmdClearColorImage(command,e->image,e->layout,&color,1,&r);image_gpu_written(e);
 }
 static void clear_depth(const p_clear_ds *c) {
     if(!state.rt.depth)return;image_entry *e=image_get(state.rt.depth);VkImageSubresourceRange r=texture_range(e,state.rt.has_dview?&state.rt.dview:NULL);r.aspectMask=0;
@@ -403,7 +618,7 @@ static void clear_depth(const p_clear_ds *c) {
         e->pending_clear_depth=1;e->pending_depth_value=value;e->pending_depth_range=r;
         image_pending_clear_track(e);image_gpu_written(e);e->attachment_seen=1;return;
     }
-    image_access(e,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);vkCmdClearDepthStencilImage(command,e->image,VK_IMAGE_LAYOUT_GENERAL,&value,1,&r);image_gpu_written(e);
+    image_access(e,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);vkCmdClearDepthStencilImage(command,e->image,e->layout,&value,1,&r);image_gpu_written(e);
 }
 static void copy_buffer_texture(const p_copy_b2t *c) {
     if(c->r.width<=0||c->r.height<=0||c->r.depth<=0)return;
@@ -414,7 +629,7 @@ static void copy_buffer_texture(const p_copy_b2t *c) {
     uint64_t stride=state.copy_stride>0?state.copy_stride:pitch;if(stride<pitch)die("Vulkan texture copy stride");post_op *p=post_new(3);p->source=buffer_create(bytes);
     for(int z=0;z<c->r.depth;z++)for(unsigned y=0;y<rows;y++)if(snapshot_read(c->src+(z*rows+y)*stride,(uint8_t*)p->source.mapped+(z*rows+y)*pitch,pitch))die("Vulkan texture copy source");
     int is3d=c->tex->d.target==NVN_TEXTURE_TARGET_3D;VkBufferImageCopy copy={.imageSubresource={e->aspect,range.baseMipLevel,range.baseArrayLayer+(is3d?0:c->r.zoffset),is3d?1:c->r.depth},.imageOffset={c->r.xoffset,c->r.yoffset,is3d?c->r.zoffset:0},.imageExtent={c->r.width,c->r.height,is3d?c->r.depth:1}};
-    vkCmdCopyBufferToImage(command,p->source.buffer,e->image,VK_IMAGE_LAYOUT_GENERAL,1,&copy);image_gpu_written(e);
+    vkCmdCopyBufferToImage(command,p->source.buffer,e->image,e->layout,1,&copy);image_gpu_written(e);
 }
 enum { TEXTURE_CLEAR_UNORM, TEXTURE_CLEAR_SNORM, TEXTURE_CLEAR_UINT, TEXTURE_CLEAR_SINT, TEXTURE_CLEAR_FLOAT };
 typedef struct { unsigned channels,bits,kind; } texture_clear_format;
@@ -472,7 +687,7 @@ static void clear_texture(const p_clear_tex *c) {
     image_access(e,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
     int whole_xy=!c->r.xoffset&&!c->r.yoffset&&c->r.width==(int)w&&c->r.height==(int)h;
     if(!is3d&&whole_xy&&vk_format(format)==e->format&&((c->is_uint&&f.channels&&f.kind==TEXTURE_CLEAR_UINT)||(!c->is_uint&&(!f.channels||f.kind==TEXTURE_CLEAR_UNORM||f.kind==TEXTURE_CLEAR_SNORM||f.kind==TEXTURE_CLEAR_FLOAT)))){
-        range.baseArrayLayer+=c->r.zoffset;range.layerCount=c->r.depth;VkClearColorValue value;memcpy(&value,&c->c,sizeof value);vkCmdClearColorImage(command,e->image,VK_IMAGE_LAYOUT_GENERAL,&value,1,&range);
+        range.baseArrayLayer+=c->r.zoffset;range.layerCount=c->r.depth;VkClearColorValue value;memcpy(&value,&c->c,sizeof value);vkCmdClearColorImage(command,e->image,e->layout,&value,1,&range);
     }else{
         // VkClearColorImage 只接受 image，不接受 typed view；编码视图像素后原位 GPU 复制，避免非法格式别名。
         // VkClearColorImage accepts an image, not a typed view; encode view pixels and copy raw GPU bytes in place, avoiding illegal format aliases.
@@ -482,7 +697,7 @@ static void clear_texture(const p_clear_tex *c) {
         if(bytes==1||bytes==2||bytes==4){uint8_t repeated[4];for(unsigned i=0;i<4;i++)repeated[i]=pattern[i%bytes];uint32_t word;memcpy(&word,repeated,4);vkCmdFillBuffer(command,p->source.buffer,0,padded,word);
             VkBufferMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT,.srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.buffer=p->source.buffer,.offset=0,.size=padded};vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,NULL,1,&barrier,0,NULL);
         }else for(uint64_t offset=0;offset<size;offset+=bytes)memcpy((uint8_t*)p->source.mapped+offset,pattern,bytes);
-        VkBufferImageCopy copy={.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,range.baseMipLevel,range.baseArrayLayer+(is3d?0:c->r.zoffset),is3d?1:c->r.depth},.imageOffset={c->r.xoffset,c->r.yoffset,is3d?c->r.zoffset:0},.imageExtent={c->r.width,c->r.height,is3d?c->r.depth:1}};vkCmdCopyBufferToImage(command,p->source.buffer,e->image,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
+        VkBufferImageCopy copy={.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,range.baseMipLevel,range.baseArrayLayer+(is3d?0:c->r.zoffset),is3d?1:c->r.depth},.imageOffset={c->r.xoffset,c->r.yoffset,is3d?c->r.zoffset:0},.imageExtent={c->r.width,c->r.height,is3d?c->r.depth:1}};vkCmdCopyBufferToImage(command,p->source.buffer,e->image,e->layout,1,&copy);
     }
     image_gpu_written(e);
 }
@@ -499,31 +714,35 @@ static void copy_texture_texture(const p_copy_t2t *c) {
     VkImageAspectFlags aspects=src->aspect & dst->aspect;if(!aspects)die("Vulkan incompatible copy aspects");
     for(unsigned aspect=1;aspect<=VK_IMAGE_ASPECT_STENCIL_BIT;aspect<<=1)if(aspects & aspect){
         VkImageSubresourceLayers sl={aspect,sr.baseMipLevel,sr.baseArrayLayer+(s3?0:c->sr.zoffset),s3?1:c->sr.depth},dl={aspect,dr.baseMipLevel,dr.baseArrayLayer+(d3?0:c->dr.zoffset),d3?1:c->dr.depth};
-        if(src->format==dst->format&&c->sr.width==c->dr.width&&c->sr.height==c->dr.height&&c->sr.depth==c->dr.depth&&!(c->flags & (1|4|8|16))){VkImageCopy region={.srcSubresource=sl,.srcOffset={c->sr.xoffset,c->sr.yoffset,s3?c->sr.zoffset:0},.dstSubresource=dl,.dstOffset={c->dr.xoffset,c->dr.yoffset,d3?c->dr.zoffset:0},.extent={c->sr.width,c->sr.height,s3||d3?c->sr.depth:1}};vkCmdCopyImage(command,src->image,VK_IMAGE_LAYOUT_GENERAL,dst->image,VK_IMAGE_LAYOUT_GENERAL,1,&region);}
-        else {VkImageBlit region={.srcSubresource=sl,.srcOffsets={{c->sr.xoffset,c->sr.yoffset,s3?c->sr.zoffset:0},{c->sr.xoffset+c->sr.width,c->sr.yoffset+c->sr.height,s3?c->sr.zoffset+c->sr.depth:1}},.dstSubresource=dl,.dstOffsets={{c->dr.xoffset,c->dr.yoffset,d3?c->dr.zoffset:0},{c->dr.xoffset+c->dr.width,c->dr.yoffset+c->dr.height,d3?c->dr.zoffset+c->dr.depth:1}}};for(int axis=0;axis<3;axis++)if(c->flags & (4<<axis)){int32_t *a=(int32_t*)&region.srcOffsets[0],*b=(int32_t*)&region.srcOffsets[1];int32_t t=a[axis];a[axis]=b[axis];b[axis]=t;}vkCmdBlitImage(command,src->image,VK_IMAGE_LAYOUT_GENERAL,dst->image,VK_IMAGE_LAYOUT_GENERAL,1,&region,(c->flags&1)&&aspect==VK_IMAGE_ASPECT_COLOR_BIT?VK_FILTER_LINEAR:VK_FILTER_NEAREST);}
+        if(src->format==dst->format&&c->sr.width==c->dr.width&&c->sr.height==c->dr.height&&c->sr.depth==c->dr.depth&&!(c->flags & (1|4|8|16))){VkImageCopy region={.srcSubresource=sl,.srcOffset={c->sr.xoffset,c->sr.yoffset,s3?c->sr.zoffset:0},.dstSubresource=dl,.dstOffset={c->dr.xoffset,c->dr.yoffset,d3?c->dr.zoffset:0},.extent={c->sr.width,c->sr.height,s3||d3?c->sr.depth:1}};vkCmdCopyImage(command,src->image,src->layout,dst->image,dst->layout,1,&region);}
+        else {VkImageBlit region={.srcSubresource=sl,.srcOffsets={{c->sr.xoffset,c->sr.yoffset,s3?c->sr.zoffset:0},{c->sr.xoffset+c->sr.width,c->sr.yoffset+c->sr.height,s3?c->sr.zoffset+c->sr.depth:1}},.dstSubresource=dl,.dstOffsets={{c->dr.xoffset,c->dr.yoffset,d3?c->dr.zoffset:0},{c->dr.xoffset+c->dr.width,c->dr.yoffset+c->dr.height,d3?c->dr.zoffset+c->dr.depth:1}}};for(int axis=0;axis<3;axis++)if(c->flags & (4<<axis)){int32_t *a=(int32_t*)&region.srcOffsets[0],*b=(int32_t*)&region.srcOffsets[1];int32_t t=a[axis];a[axis]=b[axis];b[axis]=t;}vkCmdBlitImage(command,src->image,src->layout,dst->image,dst->layout,1,&region,(c->flags&1)&&aspect==VK_IMAGE_ASPECT_COLOR_BIT?VK_FILTER_LINEAR:VK_FILTER_NEAREST);}
     }
     image_gpu_written(dst);
 }
 void mtl_set_tex_pool_n(int n) {
     if(n<0||n>1048576)die("Vulkan texture descriptor capacity %d",n);pthread_mutex_lock(&descriptor_lock);
-    if(n>texture_capacity){texture_descriptor *next=realloc(texture_descriptors,n*sizeof *next);if(!next)die("Vulkan descriptor allocation");memset(next+texture_capacity,0,(n-texture_capacity)*sizeof *next);texture_descriptors=next;texture_capacity=n;}pthread_mutex_unlock(&descriptor_lock);
+    if(n>texture_capacity){texture_descriptor *next=realloc(texture_descriptors,n*sizeof *next);if(!next)die("Vulkan descriptor allocation");memset(next+texture_capacity,0,(n-texture_capacity)*sizeof *next);texture_descriptors=next;texture_capacity=n;dirty_tex_overflow=1;atomic_fetch_add_explicit(&descriptor_generation,1,memory_order_release);}pthread_mutex_unlock(&descriptor_lock);
 }
-void mtl_reg_tex(int id,const tex_t *t,const view_t *v) {pthread_mutex_lock(&descriptor_lock);if(id<0||id>=texture_capacity)die("Vulkan texture descriptor index %d",id);texture_descriptors[id]=(texture_descriptor){.valid=1,.texture=*t};if(v){texture_descriptors[id].view=*v;static unsigned view_diagnostics;if(v->set_format&&v->format!=t->d.format&&view_diagnostics++<12)LOG("[vulkan] texture view format texture=%#x view=%#x serial=%llu",t->d.format,v->format,(unsigned long long)t->serial);}pthread_mutex_unlock(&descriptor_lock);}
+void mtl_reg_tex(int id,const tex_t *t,const view_t *v) {pthread_mutex_lock(&descriptor_lock);if(id<0||id>=texture_capacity)die("Vulkan texture descriptor index %d",id);texture_descriptors[id]=(texture_descriptor){.valid=1,.texture=*t};if(v){texture_descriptors[id].view=*v;static unsigned view_diagnostics;if(v->set_format&&v->format!=t->d.format&&view_diagnostics++<12)LOG("[vulkan] texture view format texture=%#x view=%#x serial=%llu",t->d.format,v->format,(unsigned long long)t->serial);}if(dirty_tex_count<DESC_DIRTY_RING)dirty_tex_ids[dirty_tex_count++]=id;else dirty_tex_overflow=1;atomic_fetch_add_explicit(&descriptor_generation,1,memory_order_release);pthread_mutex_unlock(&descriptor_lock);}
 void mtl_reg_samp(int id,const samp_par *p) {
     if(id<0||id>1048576)die("Vulkan sampler descriptor index %d",id);pthread_mutex_lock(&descriptor_lock);
-    if(id>=sampler_capacity){int n=(id+64)&~63;sampler_descriptor *next=realloc(sampler_descriptors,n*sizeof *next);if(!next)die("Vulkan sampler allocation");memset(next+sampler_capacity,0,(n-sampler_capacity)*sizeof *next);sampler_descriptors=next;sampler_capacity=n;}
-    sampler_descriptors[id].valid=1;sampler_descriptors[id].parameters=*p;sampler_descriptors[id].sampler=VK_NULL_HANDLE;pthread_mutex_unlock(&descriptor_lock);
+    if(id>=sampler_capacity){int n=(id+64)&~63;sampler_descriptor *next=realloc(sampler_descriptors,n*sizeof *next);if(!next)die("Vulkan sampler allocation");memset(next+sampler_capacity,0,(n-sampler_capacity)*sizeof *next);sampler_descriptors=next;sampler_capacity=n;dirty_samp_overflow=1;}
+    sampler_descriptors[id].valid=1;sampler_descriptors[id].parameters=*p;sampler_descriptors[id].sampler=VK_NULL_HANDLE;
+    if(dirty_samp_count<DESC_DIRTY_RING)dirty_samp_ids[dirty_samp_count++]=id;else dirty_samp_overflow=1;
+    atomic_fetch_add_explicit(&descriptor_generation,1,memory_order_release);
+    pthread_mutex_unlock(&descriptor_lock);
 }
 void mtl_tex_release(tex_t *t) {
     if(!device)return;mtl_finish();pthread_mutex_lock(&queue_lock);image_entry **link=&image_list;while(*link&&(*link)->serial!=t->serial)link=&(*link)->next;
-    if(*link){image_entry *e=*link;image_pending_clear_forget(e);graphics_cache_forget_image(e);*link=e->next;image_entry **hash=&image_index[e->serial&4095];while(*hash&&*hash!=e)hash=&(*hash)->hash_next;if(!*hash)die("Vulkan image index corruption");*hash=e->hash_next;while(e->views){cached_image_view *v=e->views;e->views=v->next;vkDestroyImageView(device,v->view,NULL);free(v);}vkDestroyImageView(device,e->view,NULL);vkDestroyImage(device,e->image,NULL);vkFreeMemory(device,e->memory,NULL);free(e);}pthread_mutex_unlock(&queue_lock);
+    if(*link){image_entry *e=*link;local_tex_invalidate_image(e);image_pending_clear_forget(e);graphics_cache_forget_image(e);*link=e->next;image_entry **hash=&image_index[e->serial&4095];while(*hash&&*hash!=e)hash=&(*hash)->hash_next;if(!*hash)die("Vulkan image index corruption");*hash=e->hash_next;while(e->views){cached_image_view *v=e->views;e->views=v->next;vkDestroyImageView(device,v->view,NULL);free(v);}vkDestroyImageView(device,e->view,NULL);vkDestroyImage(device,e->image,NULL);vkFreeMemory(device,e->memory,NULL);free(e);}pthread_mutex_unlock(&queue_lock);
 }
 void mtl_read_texels(const tex_t *t,unsigned level,unsigned layer,const NVNcopyRegion *r,uint8_t *dst,size_t row,size_t img) {
     if(r->width<=0||r->height<=0||r->depth<=0)return;mtl_sub_begin();dependencies_prepare_texture(t);image_entry *e=image_get(t);image_upload(e);
     if(e->aspect!=VK_IMAGE_ASPECT_COLOR_BIT)die("Vulkan depth readback pending");int bw,bh,bpb=nvn_fmt_bpb(t->d.format,&bw,&bh);
     uint32_t pitch=(r->width+bw-1)/bw*bpb,rows=(r->height+bh-1)/bh;uint64_t bytes=(uint64_t)pitch*rows*r->depth;vk_buffer readback=buffer_create(bytes);image_access(e,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT);
-    VkBufferImageCopy copy={.imageSubresource={e->aspect,level,layer,1},.imageOffset={r->xoffset,r->yoffset,r->zoffset},.imageExtent={r->width,r->height,r->depth}};vkCmdCopyImageToBuffer(command,e->image,VK_IMAGE_LAYOUT_GENERAL,readback.buffer,1,&copy);
+    VkBufferImageCopy copy={.imageSubresource={e->aspect,level,layer,1},.imageOffset={r->xoffset,r->yoffset,r->zoffset},.imageExtent={r->width,r->height,r->depth}};vkCmdCopyImageToBuffer(command,e->image,e->layout,readback.buffer,1,&copy);
     VkMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,.dstAccessMask=VK_ACCESS_HOST_READ_BIT};vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,NULL,0,NULL);uint64_t ticket=mtl_sub_commit();mtl_wait(ticket,UINT64_MAX);
+    buffer_invalidate_whole(&readback);
     // 真正 GPU 等待已结束后才持宿主写 guard，不能把 shared 锁带进 queue 等待。
     // Acquire the host-write guard only after the real GPU wait; never carry its shared lock into a queue wait.
     if(!row)row=pitch;if(!img)img=row*rows;int guarded=dm_guest_host_write_begin&&dm_guest_host_write_end;

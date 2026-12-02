@@ -209,7 +209,7 @@ def storage_image_capabilities(raw):
     return raw[:insert * 4] + declarations + raw[insert * 4:], tuple(missing)
 
 
-def postprocess_spirv(paths, backup, validator=None, workers=4):
+def postprocess_spirv(paths, backup, validator=None, workers=4, optimizer=None, relax_fp16_keys=None):
     report = []
     for path in paths:
         raw = path.read_bytes(); fixed, added = storage_image_capabilities(raw)
@@ -223,6 +223,24 @@ def postprocess_spirv(paths, backup, validator=None, workers=4):
         report.append({"key": path.stem, "added": list(added), "original_sha256": digest, "fixed_sha256": hashlib.sha256(fixed).hexdigest(), "backup": str(saved)})
     print(f"SPIR-V storage-image capability declarations repaired={len(report)}/{len(paths)}", flush=True)
     if report: (backup / "capability-report.json").write_text(json.dumps(report, indent=2) + "\n")
+    if optimizer is not None:
+        relax_set = set(relax_fp16_keys or ())
+        def optimize(path):
+            tmp = path.with_suffix(".spv.opt.tmp")
+            cmd = [str(optimizer), "-O", "--target-env=vulkan1.1"]
+            if path.stem in relax_set:
+                cmd.append("--convert-relaxed-to-half")
+            cmd.extend([str(path), "-o", str(tmp)])
+            result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            if result.returncode != 0:
+                if tmp.exists(): tmp.unlink()
+                return (path.name, result.stdout)
+            os.replace(tmp, path)
+            return None
+        with ThreadPoolExecutor(max_workers=workers) as pool: opt_errors = [err for err in pool.map(optimize, paths) if err is not None]
+        print(f"SPIR-V spirv-opt -O optimized={len(paths) - len(opt_errors)}/{len(paths)}", flush=True)
+        for name, error in opt_errors: print(f"{name}: {error}", file=sys.stderr)
+        if opt_errors: raise ValueError(f"spirv-opt failed for {len(opt_errors)} shaders")
     if validator is not None:
         def validate(path):
             result = subprocess.run([str(validator), "--target-env", "vulkan1.1", str(path)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -268,17 +286,31 @@ def main():
     parser.add_argument("--prepare-only", action="store_true"); parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--precision", choices=("full", "reduced"), default="full", help="GPU contraction policy; use separate output directories for each variant (default: full)")
     parser.add_argument("--host-subgroup-size", type=int, choices=(16, 32, 64, 128), default=32, help="Actual Vulkan subgroup size; preserve guest 32-lane warp semantics using Ryujinx adapters (default: 32)")
+    parser.add_argument("--mali-preset", action="store_true", help="Mali-G77/Valhall preset: --precision reduced --host-subgroup-size 16 --optimize --validate")
     parser.add_argument("--reuse-jobs", type=Path, help="Existing work/jobs.json; skip CASC/NSO extraction (romfs and main may be omitted)")
     parser.add_argument("--translator", type=Path, help="Reuse an existing Android dmsh_android.dll instead of building the translator")
     parser.add_argument("--postprocess-only", action="store_true", help="Repair required storage-image capability declarations in output/spirv without extraction/translation/reflection changes")
     parser.add_argument("--backup", type=Path, help="Original modified SPIR-V backup directory (default: adjacent shader-capability-backups/output-name)")
+    parser.add_argument("--optimize", action="store_true", help="Run spirv-opt -O (--target-env=vulkan1.1) before reflection and validation")
+    parser.add_argument("--spirv-opt", type=Path, default=Path.home() / "dm-work/tools/android/ndk/shader-tools/linux-x86_64/spirv-opt")
+    parser.add_argument("--relax-fp16-list", type=Path, help="Optional file listing 16-hex fragment shader keys for --convert-relaxed-to-half")
     parser.add_argument("--validate", action="store_true", help="Validate every SPIR-V module for Vulkan 1.1; fail on any validation error")
     parser.add_argument("--spirv-val", type=Path, default=Path.home() / "dm-work/tools/android/ndk/shader-tools/linux-x86_64/spirv-val")
     args = parser.parse_args()
+    if args.mali_preset:
+        args.precision = "reduced"
+        args.host_subgroup_size = 16
+        args.optimize = True
+        args.validate = True
     if args.jobs < 1: parser.error("--jobs must be positive")
     args.output = args.output.resolve(); work = args.output / "work"; packages = work / "packages"; output = args.output / "spirv"
     backup = args.backup.resolve() if args.backup is not None else args.output.parent / "shader-capability-backups" / args.output.name
     if backup.is_relative_to(args.output): parser.error("--backup must be outside the shader output directory")
+    optimizer = args.spirv_opt.resolve() if args.optimize else None
+    if optimizer is not None and not optimizer.is_file(): parser.error(f"Missing spirv-opt executable: {optimizer}")
+    relax_fp16_keys = None
+    if args.relax_fp16_list is not None:
+        relax_fp16_keys = [line.strip() for line in args.relax_fp16_list.read_text().splitlines() if line.strip() and not line.lstrip().startswith("#")]
     validator = args.spirv_val.resolve() if args.validate else None
     if validator is not None and not validator.is_file(): parser.error(f"Missing spirv-val executable: {validator}")
     if args.postprocess_only:
@@ -286,7 +318,7 @@ def main():
             parser.error("--postprocess-only accepts just output, backup and validation options")
         paths = sorted(output.glob("*.spv"))
         if not paths: parser.error(f"No SPIR-V modules in {output}")
-        postprocess_spirv(paths, backup, validator, args.jobs)
+        postprocess_spirv(paths, backup, validator, args.jobs, optimizer=optimizer, relax_fp16_keys=relax_fp16_keys)
         profile_path = output / "host-profile.json"
         if profile_path.is_file():
             profile = json.loads(profile_path.read_text())
@@ -294,6 +326,7 @@ def main():
             profile["spirv_meta_sha256"] = digest
             profile["shader_count"] = meta_count
             profile["spirv_validated"] = bool(validator)
+            profile["spirv_optimized"] = bool(optimizer)
             profile_path.write_text(json.dumps(profile, indent=2) + "\n")
         return
     if args.reuse_jobs is None and (args.romfs is None or args.main is None): parser.error("romfs and main are required unless --reuse-jobs is provided")
@@ -324,7 +357,7 @@ def main():
                 result = subprocess.run([str(args.dotnet), str(tool), str(path), str(output)], stdout=log, stderr=log)
         return result.returncode
     with ThreadPoolExecutor(max_workers=args.jobs) as pool: results = list(pool.map(batch, range(args.jobs)))
-    postprocess_spirv([output / (j["key"] + ".spv") for j in jobs if (output / (j["key"] + ".spv")).is_file()], backup, validator, args.jobs)
+    postprocess_spirv([output / (j["key"] + ".spv") for j in jobs if (output / (j["key"] + ".spv")).is_file()], backup, validator, args.jobs, optimizer=optimizer, relax_fp16_keys=relax_fp16_keys)
     good = 0
     for job in jobs:
         path = output / (job["key"] + ".res.json")
@@ -363,7 +396,7 @@ def main():
     # Save the host profile beside the cache so device installation/comparisons can distinguish 32/64 variants.
     profile = json.loads((work / "build-config.json").read_text())
     digest, _ = shader_output_digest(output)
-    profile.update(schema=2, shader_count=good, spirv_target="vulkan1.1", spirv_validated=bool(validator), spirv_meta_sha256=digest)
+    profile.update(schema=2, shader_count=good, spirv_target="vulkan1.1", spirv_validated=bool(validator), spirv_optimized=bool(optimizer), spirv_meta_sha256=digest)
     (output / "host-profile.json").write_text(json.dumps(profile, indent=2) + "\n")
     (output / "host-subgroup-size.txt").write_text(str(args.host_subgroup_size) + "\n")
 

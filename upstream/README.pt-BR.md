@@ -6,14 +6,14 @@ English: [README.md](README.md) · 中文: [README.zh-CN.md](README.zh-CN.md) ·
 
 ## Download
 
-Baixe a versão atual [v0.7.5](https://github.com/rufl/POORD2ROID/releases/tag/v0.7.5) ou consulte todas as [Releases](https://github.com/rufl/POORD2ROID/releases):
+Baixe a versão atual [v0.8.0](https://github.com/rufl/POORD2ROID/releases/tag/v0.8.0) ou consulte todas as [Releases](https://github.com/rufl/POORD2ROID/releases):
 
-1. `D2R-Android-port-v0.7.5.apk` — aplicativo Android atual.
+1. `D2R-Android-port-v0.8.0.apk` — aplicativo Android atual.
 2. `d2r-package-kit-<versão>.zip` — quando anexado, contém as ferramentas para gerar o pacote a partir dos seus próprios arquivos; caso contrário, use esta árvore de código.
 
 O APK não contém jogo. Use o kit com um agente de código para preparar os dados localmente e instalar por ADB.
 
-O APK v0.7.6 usa `versionName=0.7.6-android-port`, `versionCode=706` e SHA-256 `9e7a3be222a301da82364f456290afe68955a8593539b1e16799bcf3a955e7ea`. É o package-only completo: contém launcher Java, atividade de jogo, `classes.dex` e os perfis normal/large de touch-layout. A seleção de `preTransform` Vulkan agora usa `currentTransform` para alinhar o framebuffer ao overlay de toque e manter o cursor visível; `identity` é fallback apenas quando `currentTransform` não é suportado. A confirmação visual final em dispositivo ainda é necessária.
+O APK v0.8.0 usa `versionName=0.8.0-android-port`, `versionCode=800` (`android:debuggable=false`), tamanho `37,634,604` bytes e SHA-256 `bf24d1f7d9f9c4cfe8cbd305151bfeba0cf6e089a076424cb7a3e91670b26228`. É o package-only completo com o pacote de otimizações Mali-G77 / ARM64 (AFBC, `HOST_CACHED`, TBDR, descritores lock-free, nitidez 3-tap FP16, ARMv8.2 + ThinLTO), mantendo a mesma assinatura da v0.7.8/v0.7.9.1 para atualização direta sem reimportar o pacote. A validação A/B em dispositivo ainda é necessária.
 
 ## Escolha do driver por GPU Mali
 

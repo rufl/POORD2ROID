@@ -133,24 +133,37 @@ static void session_create_locked(const int32_t *tids,size_t count) {
     if(attempted||hal_unsupported||cycles<retry_after_cycle||!count)return;
     APerformanceHintManager *manager=api.manager();
     int64_t preferred=manager&&api.preferred_rate?api.preferred_rate(manager):-1;
-    if(!manager||(api.preferred_rate&&preferred<=0)){
+    if(!manager){
         hal_unsupported=1;
-        fprintf(stderr,"[dm] [adpf] unavailable on device HAL (manager=%d tids=%d,%d count=%zu preferred_ns=%lld); disabling ADPF hints\n",
-                manager!=NULL,tids[0],count>1?tids[1]:0,count,(long long)preferred);
+        fprintf(stderr,"[dm] [adpf] unavailable on device HAL (manager=0 api=%d tids=%d,%d count=%zu); disabling ADPF hints\n",
+                android_get_device_api_level(),tids[0],count>1?tids[1]:0,count);
         return;
     }
-    session=api.create(manager,tids,count,target_ns);
+    size_t used_count=count;
+    const int32_t *used_tids=tids;
+    session=api.create(manager,used_tids,used_count,target_ns);
+    // Some MediaTek Power HAL builds reject multi-TID sessions; retry with the active recording/present thread alone.
+    if(!session&&count>1){
+        int32_t single_tid=tids[count-1];
+        session=api.create(manager,&single_tid,1,target_ns);
+        if(session){used_tids=&tids[count-1];used_count=1;}
+    }
     if(session){
         attempted=1;retry_after_cycle=0;retry_delay_cycles=60;
-        memcpy(bound_tids,tids,count*sizeof *tids);bound_tid_count=count;
-        fprintf(stderr,"[dm] [adpf] session created tids=%d,%d count=%zu target_ns=%lld preferred_ns=%lld\n",tids[0],count>1?tids[1]:0,count,(long long)target_ns,(long long)preferred);
-        __android_log_print(ANDROID_LOG_INFO,"D2R","[adpf] session tids=%d,%d count=%zu target=%.3f ms preferred_report=%.3f ms",tids[0],count>1?tids[1]:0,count,target_ns/1e6,preferred<0?-1:preferred/1e6);
+        memcpy(bound_tids,used_tids,used_count*sizeof *used_tids);bound_tid_count=used_count;
+        fprintf(stderr,"[dm] [adpf] session created api=%d tids=%d,%d count=%zu target_ns=%lld preferred_ns=%lld\n",
+                android_get_device_api_level(),used_tids[0],used_count>1?used_tids[1]:0,used_count,(long long)target_ns,(long long)preferred);
+        __android_log_print(ANDROID_LOG_INFO,"D2R","[adpf] session tids=%d,%d count=%zu target=%.3f ms preferred_report=%.3f ms",used_tids[0],used_count>1?used_tids[1]:0,used_count,target_ns/1e6,preferred<0?-1:preferred/1e6);
+    }else if(api.preferred_rate&&preferred<=0){
+        hal_unsupported=1;
+        fprintf(stderr,"[dm] [adpf] unavailable on device HAL (api=%d preferred_ns=%lld create=null); disabling ADPF hints\n",
+                android_get_device_api_level(),(long long)preferred);
     }else{
         uint32_t delay=retry_delay_cycles;
         retry_after_cycle=cycles+delay;
         retry_delay_cycles=delay<1800?delay*2:3600;
-        fprintf(stderr,"[dm] [adpf] session creation failed manager=%d tids=%d,%d count=%zu preferred_ns=%lld retry_after_cycle=%llu\n",
-                manager!=NULL,tids[0],count>1?tids[1]:0,count,(long long)preferred,(unsigned long long)retry_after_cycle);
+        fprintf(stderr,"[dm] [adpf] session creation failed api=%d manager=%d tids=%d,%d count=%zu preferred_ns=%lld retry_after_cycle=%llu\n",
+                android_get_device_api_level(),manager!=NULL,tids[0],count>1?tids[1]:0,count,(long long)preferred,(unsigned long long)retry_after_cycle);
         __android_log_print(ANDROID_LOG_INFO,"D2R","[adpf] session creation failed; retry in %u valid frame cycles",delay);
     }
 }

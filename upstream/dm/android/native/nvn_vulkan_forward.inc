@@ -36,6 +36,20 @@ static int forward_overlap(uintptr_t address,uint64_t size,uintptr_t start,uint6
 static post_op *forward_latest_chain(post_op *copies,uintptr_t address,uint64_t size,const post_op *stop_exclusive,post_op *latest) {
     for(post_op *p=copies;p&&p!=stop_exclusive;p=p->copy_next){forward_scan_nodes++;if(p->destination&&forward_overlap(address,size,(uintptr_t)p->destination,p->size))latest=p;}return latest;
 }
+static post_op *forward_latest_batch(const async_batch *batch,post_op *copies,uintptr_t address,uint64_t size,const post_op *stop_exclusive,post_op *latest) {
+    if(!batch||batch->copy_unbounded)return forward_latest_chain(copies,address,size,stop_exclusive,latest);
+    uint32_t n=batch->copy_entry_count;
+    if(!n)return latest;
+    uintptr_t req_end=address+size;
+    uint64_t stop_order=stop_exclusive?stop_exclusive->order:UINT64_MAX;
+    const async_copy_entry *entries=batch->copy_entries;
+    for(int64_t i=(int64_t)n-1;i>=0;i--){
+        if(entries[i].order>=stop_order)continue;
+        forward_scan_nodes++;
+        if(address<entries[i].end&&entries[i].start<req_end)return entries[i].post;
+    }
+    return latest;
+}
 static int forward_host_effects(const async_batch *batch,uintptr_t address,uint64_t size,const post_op *stop_exclusive) {
     if(!batch)return 0;
     // 保留动态 *copy_tail 的首个未来输出边界；只捕获 marker 时的 order 会漏掉期间的 event。
@@ -60,13 +74,13 @@ static forward_result forward_find(uintptr_t address,uint64_t size,uint64_t alig
     const post_op *stop_exclusive=scope_marker?*scope_marker:NULL;post_op *latest=NULL;
     for(async_batch *batch=async_first;batch;batch=batch->next){
         if(batch->host_sync&&forward_host_effects(batch,address,size,NULL))return FORWARD_HOST_EFFECT;
-        if(async_any_copy_may_overlap(batch,address,size))latest=forward_latest_chain(batch->copies,address,size,NULL,latest);
+        if(async_any_copy_may_overlap(batch,address,size))latest=forward_latest_batch(batch,batch->copies,address,size,NULL,latest);
 #ifdef DM_VK_REFERENCE_GATES
         else if(forward_latest_chain(batch->copies,address,size,NULL,NULL))die("Vulkan forward bloom filter missed batch copy");
 #endif
     }
     if(pending_host_sync&&forward_host_effects(async_current,address,size,stop_exclusive))return FORWARD_HOST_EFFECT;
-    if(async_any_copy_may_overlap(async_current,address,size))latest=forward_latest_chain(post_copy_first,address,size,stop_exclusive,latest);
+    if(async_any_copy_may_overlap(async_current,address,size))latest=forward_latest_batch(async_current,post_copy_first,address,size,stop_exclusive,latest);
 #ifdef DM_VK_REFERENCE_GATES
     else if(forward_latest_chain(post_copy_first,address,size,stop_exclusive,NULL))die("Vulkan forward bloom filter missed current copy");
 #endif

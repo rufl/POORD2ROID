@@ -4,6 +4,7 @@ typedef struct uniform_version {
     uintptr_t address;
     uint32_t size;
     const uint8_t *mapped;
+    uint64_t content_hash;
     const buffer_owner *known_owner;
     uint64_t known_activation,known_offset;
     VkDescriptorBufferInfo info;
@@ -95,9 +96,10 @@ static VkDescriptorBufferInfo uniform_read_cached_read(uintptr_t address,uint32_
         uniform_read_stats.known_calls++;uniform_read_stats.known_bytes+=size;
         async_account_known_full_copy(&known,size);
         const uint8_t *src=(const uint8_t*)p->source.mapped+offset;
+        uint64_t src_hash=uniform_hash_bytes(src,size);
         if(entry){
             uniform_version_compare_bytes+=size;
-            if(!memcmp(entry->mapped,src,size)){
+            if(entry->content_hash==src_hash&&!memcmp(entry->mapped,src,size)){
                 entry->known_owner=owner;entry->known_activation=activation;entry->known_offset=offset;
                 uniform_version_hits++;return entry->info;
             }
@@ -108,7 +110,7 @@ static VkDescriptorBufferInfo uniform_read_cached_read(uintptr_t address,uint32_
         memcpy(mapped,src,size);uniform_version_read_bytes+=size;uniform_version_copy_bytes+=size;
         snapshot_read_account(size);
         if(!entry){entry=uniform_version_new();entry->address=address;entry->size=size;entry->next=uniform_versions[bucket];uniform_versions[bucket]=entry;}
-        entry->mapped=mapped;entry->info=info;entry->known_owner=owner;entry->known_activation=activation;entry->known_offset=offset;
+        entry->mapped=mapped;entry->content_hash=src_hash;entry->info=info;entry->known_owner=owner;entry->known_activation=activation;entry->known_offset=offset;
         dm_cpu_phase_end(DM_CPU_PHASE_UBO_ARENA,arena_phase);
         return info;
     }
@@ -121,19 +123,20 @@ static VkDescriptorBufferInfo uniform_read_cached_read(uintptr_t address,uint32_
         if(uniform_read_guest(address,size,mapped))die("Unreadable Vulkan cached uniform");
         uniform_version_read_bytes+=size;uniform_version_copy_bytes+=size;
         entry=uniform_version_new();entry->address=address;entry->size=size;entry->next=uniform_versions[bucket];uniform_versions[bucket]=entry;
-        entry->mapped=mapped;entry->info=info;entry->known_owner=NULL;entry->known_activation=0;entry->known_offset=0;
+        entry->mapped=mapped;entry->content_hash=uniform_hash_bytes(mapped,size);entry->info=info;entry->known_owner=NULL;entry->known_activation=0;entry->known_offset=0;
         dm_cpu_phase_end(DM_CPU_PHASE_UBO_ARENA,arena_phase);
         return info;
     }
     if(uniform_read_guest(address,size,uniform_read_scratch))die("Unreadable Vulkan cached uniform");
     uniform_version_read_bytes+=size;
     uniform_version_compare_bytes+=size;
-    if(!memcmp(entry->mapped,uniform_read_scratch,size)){uniform_version_hits++;return entry->info;}
+    uint64_t scratch_hash=uniform_hash_bytes(uniform_read_scratch,size);
+    if(entry->content_hash==scratch_hash&&!memcmp(entry->mapped,uniform_read_scratch,size)){uniform_version_hits++;return entry->info;}
     uniform_version_misses++;
     uint64_t arena_phase=dm_cpu_phase_begin();
     uint8_t *mapped;VkDescriptorBufferInfo info=uniform_allocate_overwrite(size,&mapped);
     memcpy(mapped,uniform_read_scratch,size);uniform_version_copy_bytes+=size;
-    entry->mapped=mapped;entry->info=info;entry->known_owner=NULL;entry->known_activation=0;entry->known_offset=0;
+    entry->mapped=mapped;entry->content_hash=scratch_hash;entry->info=info;entry->known_owner=NULL;entry->known_activation=0;entry->known_offset=0;
     dm_cpu_phase_end(DM_CPU_PHASE_UBO_ARENA,arena_phase);
     return info;
 }
@@ -148,13 +151,20 @@ static void descriptor_payload_build(const shader_entry *shader,const VkWriteDes
             else {const VkDescriptorImageInfo *image=&w->pImageInfo[j];descriptor_payload[cursor++]=(uintptr_t)image->sampler;descriptor_payload[cursor++]=(uintptr_t)image->imageView;descriptor_payload[cursor++]=image->imageLayout;}
         }
     }
-    if(cursor!=words)die("Vulkan descriptor payload plan mismatch");descriptor_payload_words=cursor;descriptor_payload_hash=14695981039346656037ull;
+    if(cursor!=words)die("Vulkan descriptor payload plan mismatch");descriptor_payload_words=cursor;
+#if defined(__ARM_FEATURE_CRC32)
+    uint32_t c1=0xffffffffu,c2=0x9e3779b9u;
+    for(size_t i=0;i<cursor;i++){uint64_t w=descriptor_payload[i];c1=__builtin_arm_crc32cd(c1,w);c2=__builtin_arm_crc32d(c2,w);}
+    descriptor_payload_hash=((uint64_t)c1<<32)|c2;
+#else
+    descriptor_payload_hash=14695981039346656037ull;
     // 显式字段编码，不把 Vulkan 结构体未定义的 padding 当作内容。
     // Encode explicit fields rather than treating unspecified Vulkan structure padding as content.
     for(size_t i=0;i<cursor;i++){descriptor_payload_hash^=descriptor_payload[i];descriptor_payload_hash*=1099511628211ull;}
     // 64 KiB arena offset 的低位相同，末尾混合高位防止所有模型版本挤进同一个桶。
     // Arena offsets share low 64 KiB bits; mix high bits at the end so model versions do not all land in one bucket.
     descriptor_payload_hash^=descriptor_payload_hash>>33;descriptor_payload_hash*=0xff51afd7ed558ccdull;descriptor_payload_hash^=descriptor_payload_hash>>33;
+#endif
 }
 static VkDescriptorSet descriptor_cache_find_read(const shader_entry *shader,const VkWriteDescriptorSet *writes);
 static VkDescriptorSet descriptor_cache_find(const shader_entry *shader,const VkWriteDescriptorSet *writes) {

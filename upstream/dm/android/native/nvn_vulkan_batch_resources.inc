@@ -69,7 +69,7 @@ static void batch_resources_release(unsigned slot) {
     // batch, 80 MB per frame), measured at about 30% of the draw phase. Retaining the chunks and clearing
     // `used` keeps the zero-padding semantics: the new content overwrites the prefix, the excess old tail is
     // cleared, and everything beyond was never written and stays zero.
-    for(uniform_chunk *c=r->uniforms;c;c=c->next)c->used=0;
+    for(uniform_chunk *c=r->uniforms;c;c=c->next){c->used=0;c->byte_used=0;c->byte_flushed=0;}
     r->uniform_current=r->uniforms;
     if(batch_resource_selected==slot){descriptor_chunks=NULL;descriptor_current=NULL;uniform_chunks=NULL;uniform_current=NULL;uniform_reset();binding_cache_reset();}
 }

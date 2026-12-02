@@ -7,7 +7,7 @@ import re
 import sys
 
 source = Path(__file__).resolve().parents[2] / "host/entry.S"
-text = source.read_text()
+text = source.read_text(encoding="utf-8")
 symbols = ["unimpl_stubs", "unimpl_entry", "unimpl_c", "dm_gate", "gate_dispatch", "dm_thread_enter", "dm_thread_returned"]
 for symbol in symbols:
     text = re.sub(r"\b_" + symbol + r"\b", symbol, text)
@@ -26,12 +26,11 @@ helper = """
     .type dm_android_context_entry, %function
     .p2align 2
 dm_android_context_entry:
-    sub sp, sp, #64
-    stp x0, x1, [sp, #0]
-    // 只查询当前TP；不驱逐及仅所有者撤销保证命中项保持有效。
-    // Query only the current TP: no eviction and owner-only withdrawal keep a hit valid.
-    // 快路异或及零分支不修改条件标志；只有慢路保存和恢复 NZCV。
-    // XOR and zero branches preserve flags on hits; only the slow path saves/restores NZCV.
+    stp x0, x1, [sp, #-16]!
+    // 只查询当前TP；不驱逐及仅所有者撤销保证命中项保持有效，同线程写-读由 ARM64 程序序保证，无需 serializing ldar。
+    // Query only the current TP: no eviction and owner-only withdrawal keep a hit valid; same-thread Po orders the read without ldar.
+    // 快路异或及零分支不修改条件标志；只有慢路分配完整栈帧并保存/恢复 NZCV 与浮点控制状态。
+    // XOR and zero branches preserve flags on hits; only the slow path allocates full stack and saves/restores NZCV/FP state.
     mrs x16, tpidr_el0
     eor x0, x16, x16, lsr #DM_ANDROID_CONTEXT_CACHE_HASH_SHIFT
     lsr x0, x0, #4
@@ -39,22 +38,23 @@ dm_android_context_entry:
     adrp x1, dm_android_context_cache
     add x1, x1, :lo12:dm_android_context_cache
     add x1, x1, x0, lsl #DM_ANDROID_CONTEXT_CACHE_ENTRY_SHIFT
-    add x1, x1, #8
-    ldar x0, [x1]
+    ldr x0, [x1, #8]
     eor x0, x0, x16
     cbnz x0, .Lcontext_cache_miss
-    ldr x16, [x1, #8]
-    b .Lcontext_restore_integer
+    ldr x16, [x1, #16]
+    ldp x0, x1, [sp], #16
+    ret
 .Lcontext_cache_miss:
     // 命中不调用也不用x2；只有慢路保存x2/lr和控制状态。
     // Hits neither call nor use x2; only the slow path saves x2/lr and control state.
-    stp x2, x30, [sp, #16]
+    sub sp, sp, #48
+    stp x2, x30, [sp, #0]
     mrs x2, nzcv
-    str x2, [sp, #32]
+    str x2, [sp, #16]
     mrs x2, fpsr
-    str x2, [sp, #40]
+    str x2, [sp, #24]
     mrs x2, fpcr
-    str x2, [sp, #48]
+    str x2, [sp, #32]
     adrp x0, :tlsdesc:dm_android_context_storage
     ldr x1, [x0, :tlsdesc_lo12:dm_android_context_storage]
     add x0, x0, :tlsdesc_lo12:dm_android_context_storage
@@ -65,23 +65,22 @@ dm_android_context_entry:
     // 通常解析器不改变浮点状态；相同时避免代价很高的控制寄存器写入。
     // Resolvers normally leave FP state intact; avoid costly control-register writes when unchanged.
     mrs x2, fpcr
-    ldr x1, [sp, #48]
+    ldr x1, [sp, #32]
     cmp x2, x1
     b.eq 1f
     msr fpcr, x1
 1:  mrs x2, fpsr
-    ldr x1, [sp, #40]
+    ldr x1, [sp, #24]
     cmp x2, x1
     b.eq 2f
     msr fpsr, x1
 2:
-    ldr x2, [sp, #32]
+    ldr x2, [sp, #16]
     msr nzcv, x2
-    ldp x2, x30, [sp, #16]
-.Lcontext_restore_integer:
-    ldp x0, x1, [sp, #0]
-    add sp, sp, #64
+    ldp x2, x30, [sp, #0]
+    add sp, sp, #48
+    ldp x0, x1, [sp], #16
     ret
     .size dm_android_context_entry, .-dm_android_context_entry
 """
-Path(sys.argv[1]).write_text(text + "\n" + helper + '\n.section .note.GNU-stack,"",%progbits\n')
+Path(sys.argv[1]).write_text(text + "\n" + helper + '\n.section .note.GNU-stack,"",%progbits\n', encoding="utf-8")

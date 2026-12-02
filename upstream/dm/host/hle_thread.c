@@ -169,10 +169,17 @@ extern void dm_thread_enter(uint64_t entry, uint64_t arg, uint64_t sp);   // ent
 uint32_t (*dm_thread_tick_fn)(void);   // 取当前游戏拍；diag.c 初始化时登记（单测不登记，拍号记 0） | Gets the current game tick; registered when diag.c initializes (unit tests do not register it, the tick number is recorded as 0)
 void crash_thread_init(void);
 void guest_thread_init(void);   // thread.c：每线程 TSD 槽（门、x18、TLS、TLR）唯一设置点 | thread.c: the single place that sets the per-thread TSD slots (gate, x18, TLS, TLR)
+#ifdef __ANDROID__
+extern void dm_android_pin_guest_thread(void);
+#pragma weak dm_android_pin_guest_thread
+#endif
 static void *thread_main(void *p) {
     thr_t *t = p;
     pthread_setspecific(g_keythr, t);
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#ifdef __ANDROID__
+    if (dm_android_pin_guest_thread) dm_android_pin_guest_thread();
+#endif
     qos_class_t qc = QOS_CLASS_UNSPECIFIED; int rp = 0;
     pthread_get_qos_class_np(pthread_self(), &qc, &rp); t->qos = (uint32_t)qc;
     t->mport = pthread_mach_thread_np(pthread_self());
@@ -482,7 +489,9 @@ int svc_thread(int num, uint64_t *regs) {
             static _Thread_local struct { uint64_t window; unsigned count; } yield_backoff;
             uint64_t y0 = now_ns();
             if (!yield_backoff.window || y0 - yield_backoff.window > 16000000ull) { yield_backoff.window = y0; yield_backoff.count = 0; }
-            if (++yield_backoff.count > 16) { struct timespec gap = {0, 100000}; nanosleep(&gap, 0); }
+            ++yield_backoff.count;
+            if (yield_backoff.count > 64) { struct timespec gap = {0, 100000}; nanosleep(&gap, 0); }
+            else if (yield_backoff.count > 32) { struct timespec gap = {0, 25000}; nanosleep(&gap, 0); }
             else sched_yield();
             if (me && me->handle == 0x1001) { g_main_yield_ns += now_ns() - y0; g_main_yield_n++; }
         }

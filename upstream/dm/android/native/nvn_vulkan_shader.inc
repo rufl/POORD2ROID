@@ -9,12 +9,124 @@ typedef struct shader_entry {
     // 被折进 dispatch Z 的倍数（Mali：LocalSize Z 已折到 MALI_LOCAL_Z_TARGET），1 表示没折。
     // The factor folded into the dispatch Z (Mali: LocalSize Z folded to MALI_LOCAL_Z_TARGET); 1 means none.
     uint32_t local_z_fold;
+    // SPIR-V raster facts for TBDR full-coverage LOAD_OP_DONT_CARE proof.
+    int pos_attr, pos_w1, may_discard, writes_smask;
+    uint32_t color_output_mask;
     vk_buffer constant_buffer;
-    struct shader_entry *next;
+    struct shader_entry *next, *hash_next;
 } shader_entry;
 static void graphics_probe_cs_inputs(const struct shader_entry *shader,const VkWriteDescriptorSet *writes,uint32_t count,const uint32_t *dynamic_offsets,unsigned dynamic_count);
 static void graphics_probe_cs_outputs(const struct shader_entry *shader);
 static shader_entry *shader_list;
+static shader_entry *shader_index[2048];
+static unsigned shader_key_bucket(const char *key) {
+    uint64_t h = 14695981039346656037ull;
+    for (const unsigned char *p = (const unsigned char *)key; *p; ++p) h = (h ^ *p) * 1099511628211ull;
+    return (unsigned)((h ^ (h >> 33)) & 2047u);
+}
+static void shader_extract_raster_facts(shader_entry *s, const uint32_t *words, size_t count) {
+    s->pos_attr = -1; s->pos_w1 = 0; s->may_discard = 0; s->writes_smask = 0; s->color_output_mask = 0;
+    if (count < 5 || (s->stage != 0 && s->stage != 1)) return;
+    if (s->stage == 1) {
+        // Scan fragment shader for discard/demote, SampleMask output, and output color locations.
+        uint32_t out_vars[32]; unsigned n_out = 0;
+        uint32_t loc_ids[64], loc_vals[64]; unsigned n_loc = 0;
+        size_t at = 5;
+        while (at < count) {
+            uint32_t op = words[at] & 0xFFFFu, len = words[at] >> 16;
+            if (!len || at + len > count) break;
+            if (op == 252 || op == 238 || op == 4416) s->may_discard = 1; // OpKill / Demote / Terminate
+            else if (op == 71 && len >= 4) { // OpDecorate
+                uint32_t id = words[at + 1], dec = words[at + 2], val = words[at + 3];
+                if (dec == 11 && val == 20) s->writes_smask = 1; // BuiltIn SampleMask
+                else if (dec == 30 && n_loc < 64) { loc_ids[n_loc] = id; loc_vals[n_loc] = val; n_loc++; }
+            } else if (op == 59 && len >= 4 && words[at + 3] == 3 && n_out < 32) { // OpVariable Output
+                out_vars[n_out++] = words[at + 2];
+            }
+            at += len;
+        }
+        for (unsigned i = 0; i < n_out; i++)
+            for (unsigned j = 0; j < n_loc; j++)
+                if (loc_ids[j] == out_vars[i] && loc_vals[j] < 8) s->color_output_mask |= (1u << loc_vals[j]);
+    } else if (s->stage == 0) {
+        // Conservative vertex passthrough check: only proves pos_attr when Position output is stored
+        // directly from an Input variable (or CompositeConstruct of Input.xy + constants 0.0, 1.0) with no arithmetic.
+        uint32_t pos_var = 0, pos_struct = 0, pos_member = UINT32_MAX;
+        uint32_t in_vars[32], in_locs[32]; unsigned n_in = 0;
+        uint32_t loc_ids[64], loc_vals[64]; unsigned n_loc = 0;
+        uint32_t f_const_id[32]; float f_const_val[32]; unsigned n_fc = 0;
+        uint32_t load_id[64], load_src[64]; unsigned n_load = 0;
+        uint32_t extract_id[64], extract_src[64], extract_idx[64]; unsigned n_ext = 0;
+        uint32_t cc_id[32], cc_op[32][4]; unsigned n_cc = 0;
+        uint32_t ac_pos_ptr[16]; unsigned n_ac = 0;
+        size_t at = 5;
+        while (at < count) {
+            uint32_t op = words[at] & 0xFFFFu, len = words[at] >> 16;
+            if (!len || at + len > count) break;
+            if (op == 71 && len >= 4) { // OpDecorate
+                if (words[at + 2] == 11 && words[at + 3] == 0) pos_var = words[at + 1]; // BuiltIn Position
+                else if (words[at + 2] == 30 && n_loc < 64) { loc_ids[n_loc] = words[at + 1]; loc_vals[n_loc] = words[at + 3]; n_loc++; }
+            } else if (op == 72 && len >= 5) { // OpMemberDecorate
+                if (words[at + 3] == 11 && words[at + 4] == 0) { pos_struct = words[at + 1]; pos_member = words[at + 2]; }
+            } else if (op == 59 && len >= 4 && words[at + 3] == 1 && n_in < 32) { // OpVariable Input
+                in_vars[n_in++] = words[at + 2];
+            } else if (op == 43 && len == 4 && n_fc < 32) { // OpConstant (32-bit float candidate)
+                float v; memcpy(&v, &words[at + 3], 4);
+                f_const_id[n_fc] = words[at + 2]; f_const_val[n_fc] = v; n_fc++;
+            } else if (op == 61 && len >= 4 && n_load < 64) { // OpLoad
+                load_id[n_load] = words[at + 2]; load_src[n_load] = words[at + 3]; n_load++;
+            } else if (op == 81 && len >= 5 && n_ext < 64) { // OpCompositeExtract
+                extract_id[n_ext] = words[at + 2]; extract_src[n_ext] = words[at + 3]; extract_idx[n_ext] = words[at + 4]; n_ext++;
+            } else if (op == 80 && len == 7 && n_cc < 32) { // OpCompositeConstruct vec4
+                cc_id[n_cc] = words[at + 2];
+                for (int k = 0; k < 4; k++) cc_op[n_cc][k] = words[at + 3 + k];
+                n_cc++;
+            } else if (op == 65 && len >= 5 && n_ac < 16) { // OpAccessChain
+                // Check if accessing Position member of Output struct
+                if (pos_struct && words[at + 3] == pos_var) ac_pos_ptr[n_ac++] = words[at + 2];
+            } else if (op == 62 && len >= 3) { // OpStore ptr, obj
+                uint32_t ptr = words[at + 1], obj = words[at + 2];
+                int is_pos = (pos_var && ptr == pos_var);
+                for (unsigned a = 0; !is_pos && a < n_ac; a++) if (ac_pos_ptr[a] == ptr) is_pos = 1;
+                if (is_pos) {
+                    // Case 1: direct load of an Input vec4
+                    for (unsigned l = 0; l < n_load; l++) if (load_id[l] == obj) {
+                        for (unsigned iv = 0; iv < n_in; iv++) if (in_vars[iv] == load_src[l]) {
+                            for (unsigned j = 0; j < n_loc; j++) if (loc_ids[j] == in_vars[iv] && loc_vals[j] < 16) {
+                                s->pos_attr = (int)loc_vals[j]; s->pos_w1 = 0; return;
+                            }
+                        }
+                    }
+                    // Case 2: CompositeConstruct(in.x, in.y, 0.0, 1.0) or (in.x, in.y, in.z, 1.0)
+                    for (unsigned c = 0; c < n_cc; c++) if (cc_id[c] == obj) {
+                        uint32_t src_var = 0; int ok = 1; int w1 = 0;
+                        for (int comp = 0; comp < 2; comp++) {
+                            uint32_t cid = cc_op[c][comp]; uint32_t found = 0;
+                            for (unsigned ex = 0; ex < n_ext; ex++) if (extract_id[ex] == cid && extract_idx[ex] == (uint32_t)comp) {
+                                for (unsigned l = 0; l < n_load; l++) if (load_id[l] == extract_src[ex]) found = load_src[l];
+                            }
+                            if (!found || (src_var && src_var != found)) { ok = 0; break; }
+                            src_var = found;
+                        }
+                        if (ok && src_var) {
+                            // Verify component 3 (w) is constant 1.0f
+                            for (unsigned fc = 0; fc < n_fc; fc++) if (f_const_id[fc] == cc_op[c][3] && f_const_val[fc] == 1.0f) w1 = 1;
+                            if (w1) {
+                                for (unsigned iv = 0; iv < n_in; iv++) if (in_vars[iv] == src_var) {
+                                    for (unsigned j = 0; j < n_loc; j++) if (loc_ids[j] == src_var && loc_vals[j] < 16) {
+                                        s->pos_attr = (int)loc_vals[j]; s->pos_w1 = 1; return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            at += len;
+        }
+        (void)in_locs; (void)pos_member;
+    }
+}
 // 提交线程与预热线程共享着色器/通道/布局表；这把锁串行化表的增查，预热对象因此直接进入运行期缓存。
 // The submit and warm threads share the shader/pass/layout tables; this lock serializes table access so warmed objects land directly in the runtime caches.
 static pthread_mutex_t graphics_object_lock=PTHREAD_MUTEX_INITIALIZER;
@@ -213,8 +325,9 @@ static VkDescriptorType descriptor_type(const shader_binding *b) {
     return VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 }
 static shader_entry *shader_load_by_key(const char *key,int stats,int fatal) {
+    unsigned bucket = shader_key_bucket(key);
     pthread_mutex_lock(&graphics_object_lock);
-    for(shader_entry *s=shader_list;s;s=s->next)if(!strcmp(s->key,key)){pthread_mutex_unlock(&graphics_object_lock);return s;}
+    for(shader_entry *s=shader_index[bucket];s;s=s->hash_next)if(!strcmp(s->key,key)){pthread_mutex_unlock(&graphics_object_lock);return s;}
     resource_create_start creation=stats?resource_create_begin():(resource_create_start){0};
     size_t bytes;uint32_t *meta=fatal?read_shader_file(key,"meta",&bytes):read_shader_file_opt(key,"meta",&bytes);
     if(!meta){pthread_mutex_unlock(&graphics_object_lock);return NULL;}
@@ -231,11 +344,13 @@ static shader_entry *shader_load_by_key(const char *key,int stats,int fatal) {
     { uint32_t folded=0;uint32_t *rewritten=shader_fold_local_z((const uint32_t*)code,bytes/sizeof(uint32_t),&folded);
       if(rewritten){s->local_z_fold=folded;mi.pCode=rewritten;}
       VK_CHECK(vkCreateShaderModule(device,&mi,NULL,&s->module));
+      shader_extract_raster_facts(s, (const uint32_t *)code, bytes / sizeof(uint32_t));
       if(rewritten)free(rewritten); }
     free(code);
     // 反射与 shader 同寿命；只预计算布局和索引，不缓存动态资源地址或工作区指针。
     // Reflection lives with the shader; precompute only layout and indices, never dynamic resource addresses or scratch pointers.
     if(s->count){s->binding_plan=calloc(s->count,sizeof *s->binding_plan);if(!s->binding_plan)die("Vulkan shader binding plan allocation");}
+    VkShaderStageFlags stage_flag=s->stage==0?VK_SHADER_STAGE_VERTEX_BIT:s->stage==1?VK_SHADER_STAGE_FRAGMENT_BIT:s->stage==5?VK_SHADER_STAGE_COMPUTE_BIT:(VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT|VK_SHADER_STAGE_COMPUTE_BIT);
     VkDescriptorSetLayoutBinding bindings[256];for(unsigned i=0;i<s->count;i++){
         const shader_binding *b=&s->bindings[i];if(!b->count||b->count>128)die("Vulkan descriptor array capacity");
         shader_binding_plan *p=&s->binding_plan[i];p->type=descriptor_type(b);p->dynamic_index=-1;
@@ -247,7 +362,7 @@ static shader_entry *shader_load_by_key(const char *key,int stats,int fatal) {
             p->uniform_pointer=s->stage==5&&off>=0x210&&off<0x310;p->storage_slot=(off-(p->uniform_pointer?0x210:(int)base))/16;
             if(b->cb_slot!=0||p->storage_slot<0||p->storage_slot>=16)die("Vulkan storage buffer mapping pending: shader=%s cb=%u offset=%#x",s->key,b->cb_slot,off);
         }
-        bindings[i]=(VkDescriptorSetLayoutBinding){.binding=b->binding,.descriptorType=p->type,.descriptorCount=b->count,.stageFlags=VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT|VK_SHADER_STAGE_COMPUTE_BIT};
+        bindings[i]=(VkDescriptorSetLayoutBinding){.binding=b->binding,.descriptorType=p->type,.descriptorCount=b->count,.stageFlags=stage_flag};
     }
     // 动态 uniform 的条数必须落在设备上限内；超限就整批退回静态，不能带病创建布局。
     // The dynamic uniform count must fit the device limit; if it does not, fall back to static for all of them
@@ -275,7 +390,7 @@ static shader_entry *shader_load_by_key(const char *key,int stats,int fatal) {
     {unsigned dynamic_sum=0;
      for(unsigned i=0;i<s->count;i++)if(s->binding_plan[i].type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)dynamic_sum+=s->bindings[i].count;
      if(s->dynamic_count!=dynamic_sum)die("Vulkan dynamic uniform placement: shader=%s placed=%u expected=%u",s->key,s->dynamic_count,dynamic_sum);}
-    VkDescriptorSetLayoutCreateInfo li={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,.bindingCount=s->count,.pBindings=bindings};VK_CHECK(vkCreateDescriptorSetLayout(device,&li,NULL,&s->layout));s->next=shader_list;shader_list=s;
+    VkDescriptorSetLayoutCreateInfo li={.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,.bindingCount=s->count,.pBindings=bindings};VK_CHECK(vkCreateDescriptorSetLayout(device,&li,NULL,&s->layout));s->next=shader_list;shader_list=s;s->hash_next=shader_index[bucket];shader_index[bucket]=s;
     pthread_mutex_unlock(&graphics_object_lock);
     if(stats)resource_create_end(0,creation,s->key,NULL);LOG("[vulkan] shader %s stage=%u bindings=%u dynamic_uniforms=%u",s->key,s->stage,s->count,s->dynamic_count);return s;
 }
@@ -304,17 +419,37 @@ static void program_remove(const prog_t *program) {
 static VkSamplerAddressMode wrap_mode(unsigned wrap) {switch(wrap){case 1:return VK_SAMPLER_ADDRESS_MODE_REPEAT;case 6:return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;case 4:case 5:return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;default:return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;}}
 #include "nvn_vulkan_sampler.inc"
 
-static texture_descriptor descriptor_texture(int id) {
-    texture_descriptor d={0};pthread_mutex_lock(&descriptor_lock);if(id>=0&&id<texture_capacity)d=texture_descriptors[id];pthread_mutex_unlock(&descriptor_lock);return d;
+static const texture_descriptor *descriptor_texture_ptr(int id, image_entry ***cache_slot) {
+    descriptor_sync_local();
+    if (LIKELY(id >= 0 && id < local_tex_cap)) {
+        if (cache_slot) *cache_slot = &local_tex_descs[id].cached_image;
+        return &local_tex_descs[id].desc;
+    }
+    static const texture_descriptor empty = {0};
+    if (cache_slot) *cache_slot = NULL;
+    return &empty;
 }
-static image_entry *descriptor_image(const texture_descriptor *d,uint32_t type,int storage,VkPipelineStageFlags stage,VkAccessFlags access) {
-    if(d->valid){image_entry *e=image_get(&d->texture);if(!storage||(e->texture.has_layout&&e->texture.mem))image_upload(e);if(storage){e->storage_seen=1;image_gpu_written(e);}image_access(e,stage,access);return e;}
+static texture_descriptor descriptor_texture(int id) {
+    return *descriptor_texture_ptr(id, NULL);
+}
+static image_entry *descriptor_image_cached(const texture_descriptor *d, image_entry **cache_slot, uint32_t type, int storage, VkPipelineStageFlags stage, VkAccessFlags access) {
+    if (LIKELY(d->valid)) {
+        image_entry *e = (cache_slot && *cache_slot && (*cache_slot)->serial == d->texture.serial) ? *cache_slot : image_get(&d->texture);
+        if (cache_slot) *cache_slot = e;
+        if (!storage || (e->texture.has_layout && e->texture.mem)) image_upload(e);
+        if (storage) { image_promote_storage(e); image_gpu_written(e); }
+        image_access(e, stage, access);
+        return e;
+    }
     // 未绑定采样资源保留零贴图；可写空槽用独立图像，防止计算输出污染后续采样。
     // Keep unbound sampled resources zero; separate writable images prevent compute output from polluting later samples.
     static tex_t dummy[2][32];unsigned index=(type&255)+(!!(type&256))*6+(!!(type&1024))*12;if(index>=32)die("Dummy texture type %u",type);
     tex_t *t=&dummy[!!storage][index];
     if(!t->serial){t->serial=UINT64_MAX-index-(!!storage)*32;t->d=(nvn_texdesc){.target=(type&255)==4?NVN_TEXTURE_TARGET_3D:(type&255)==5?NVN_TEXTURE_TARGET_CUBEMAP:(type&256)?NVN_TEXTURE_TARGET_2D_ARRAY:NVN_TEXTURE_TARGET_2D,.width=1,.height=1,.depth=(type&255)==5?6:1,.levels=1,.format=(type&1024)?NVN_FORMAT_DEPTH32F:NVN_FORMAT_RGBA8};nvn_tex_layout(&t->d,&t->L);}
-    image_entry *e=image_get(t);if(storage)e->storage_seen=1;if(!e->populated){image_access(e,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);VkClearColorValue zero={0};VkImageSubresourceRange r={e->aspect,0,1,0,e->texture.L.layers};if(type&1024){VkClearDepthStencilValue depth={1,0};vkCmdClearDepthStencilImage(command,e->image,VK_IMAGE_LAYOUT_GENERAL,&depth,1,&r);}else vkCmdClearColorImage(command,e->image,VK_IMAGE_LAYOUT_GENERAL,&zero,1,&r);e->populated=1;}image_access(e,stage,access);return e;
+    image_entry *e=image_get(t);if(storage)image_promote_storage(e);if(!e->populated){image_access(e,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);VkClearColorValue zero={0};VkImageSubresourceRange r={e->aspect,0,1,0,e->texture.L.layers};if(type&1024){VkClearDepthStencilValue depth={1,0};vkCmdClearDepthStencilImage(command,e->image,e->layout,&depth,1,&r);}else vkCmdClearColorImage(command,e->image,e->layout,&zero,1,&r);e->populated=1;}image_access(e,stage,access);return e;
+}
+static image_entry *descriptor_image(const texture_descriptor *d,uint32_t type,int storage,VkPipelineStageFlags stage,VkAccessFlags access) {
+    return descriptor_image_cached(d, NULL, type, storage, stage, access);
 }
 static void shader_mark_storage_images(const shader_entry *s) {
     if(!s||!s->has_storage_images)return;
@@ -322,8 +457,13 @@ static void shader_mark_storage_images(const shader_entry *s) {
         const shader_binding *b=&s->bindings[i];
         if(b->kind!=4||(b->type&255)==2)continue;
         for(unsigned j=0;j<b->count;j++){
-            texture_descriptor descriptor=descriptor_texture(shader_handle(b,s->stage,j)&0xfffff);
-            if(descriptor.valid)image_get(&descriptor.texture)->storage_seen=1;
+            image_entry **slot=NULL;
+            const texture_descriptor *descriptor=descriptor_texture_ptr(shader_handle(b,s->stage,j)&0xfffff,&slot);
+            if(descriptor->valid){
+                image_entry *e=(slot&&*slot&&(*slot)->serial==descriptor->texture.serial)?*slot:image_get(&descriptor->texture);
+                if(slot)*slot=e;
+                image_promote_storage(e);
+            }
         }
     }
 }
@@ -352,22 +492,33 @@ static VkDescriptorBufferInfo uniform_buffer(shader_entry *s,const shader_bindin
     // 支持缓冲与每个着色器的 c1 始终不变，跨绘制共享，避免反复清零 64 KiB。
     // Support data and each shader's c1 are immutable; share across draws instead of repeatedly clearing 64 KiB.
     static vk_buffer support,zero;
-    if(b->kind==0){if(!support.buffer){support=buffer_create(65536);memset(support.mapped,0,65536);for(int i=0;i<73;i++)*(float*)((uint8_t*)support.mapped+192+16*i)=1;immutable_buffer_bytes+=support.capacity;}return (VkDescriptorBufferInfo){support.buffer,0,65536};}
-    if(b->slot==1){if(!s->constant_buffer.buffer){s->constant_buffer=buffer_create(65536);memset(s->constant_buffer.mapped,0,65536);memcpy(s->constant_buffer.mapped,s->c1,s->c1_size);immutable_buffer_bytes+=s->constant_buffer.capacity;}return (VkDescriptorBufferInfo){s->constant_buffer.buffer,0,65536};}
+    if(b->kind==0){if(!support.buffer){support=buffer_create(65536);memset(support.mapped,0,65536);for(int i=0;i<73;i++)*(float*)((uint8_t*)support.mapped+192+16*i)=1;buffer_flush_whole(&support);immutable_buffer_bytes+=support.capacity;}return (VkDescriptorBufferInfo){support.buffer,0,65536};}
+    if(b->slot==1){if(!s->constant_buffer.buffer){s->constant_buffer=buffer_create(65536);memset(s->constant_buffer.mapped,0,65536);memcpy(s->constant_buffer.mapped,s->c1,s->c1_size);buffer_flush_whole(&s->constant_buffer);immutable_buffer_bytes+=s->constant_buffer.capacity;}return (VkDescriptorBufferInfo){s->constant_buffer.buffer,0,65536};}
     if(b->slot==0){VkDescriptorBufferInfo current;if(uniform_driver_current(s->stage,0,&current))return uniform_dynamic_split(b,current,dynamic_offset);
-        uint8_t data[0x610]={0};unsigned base=s->stage==0?0x110:s->stage==5?0x310:0x510;
+        unsigned base=s->stage==0?0x110:s->stage==5?0x310:0x510;
+#ifndef DM_VK_REFERENCE_GATES
+        return uniform_dynamic_split(b,uniform_driver(s->stage,0,c0_shadow[s->stage],base+256),dynamic_offset);
+#else
+        uint8_t data[0x610]={0};
         for(unsigned i=0;i<16;i++){memcpy(data+base+16*i,&state.ssbo[s->stage][i].addr,8);uint32_t size=state.ssbo[s->stage][i].size;memcpy(data+base+16*i+8,&size,4);}
         // 计算 c0 同时保存 0x210 的 UBO 地址表和 0x310 的 SSBO 地址表。
         // Compute c0 contains both the UBO address table at 0x210 and the SSBO table at 0x310.
         if(s->stage==5)for(unsigned i=0;i<16;i++){memcpy(data+0x210+16*i,&state.ubo[5][i].addr,8);uint32_t size=state.ubo[5][i].size;memcpy(data+0x210+16*i+8,&size,4);}
-        return uniform_dynamic_split(b,uniform_driver(s->stage,0,data,base+256),dynamic_offset);}
+        return uniform_dynamic_split(b,uniform_driver(s->stage,0,data,base+256),dynamic_offset);
+#endif
+    }
     if(b->slot==2){VkDescriptorBufferInfo current;if(uniform_driver_current(s->stage,1,&current))return uniform_dynamic_split(b,current,dynamic_offset);
+#ifndef DM_VK_REFERENCE_GATES
+        return uniform_dynamic_split(b,uniform_driver(s->stage,1,c2_shadow[s->stage],sizeof c2_shadow[0]),dynamic_offset);
+#else
         uint8_t data[0x968]={0};for(unsigned i=0;i<128;i++){uint32_t tex=state.textures[s->stage][i],samp=state.samplers[s->stage][i];memcpy(data+0x168+8*i,&tex,4);memcpy(data+0x568+8*i,&samp,4);}for(unsigned i=0;i<8;i++){uint32_t image=state.images[s->stage][i];memcpy(data+0x120+8*i,&image,4);}
-        return uniform_dynamic_split(b,uniform_driver(s->stage,1,data,sizeof data),dynamic_offset);}
+        return uniform_dynamic_split(b,uniform_driver(s->stage,1,data,sizeof data),dynamic_offset);
+#endif
+    }
     if(b->slot>=3&&b->slot<19){const p_bind_buf *u=&state.ubo[s->stage][b->slot-3];uint32_t n=u->addr&&u->size?(u->size<65536?u->size:65536):0;
         // 未绑定 uniform 的完整范围同为零，可共享一个不可变页，不占每 draw 的 arena 空间。
         // Unbound uniforms have the same all-zero range, so share an immutable page without per-draw arena space.
-        if(!n){if(!zero.buffer){zero=buffer_create(65536);memset(zero.mapped,0,65536);immutable_buffer_bytes+=zero.capacity;}return (VkDescriptorBufferInfo){zero.buffer,0,65536};}
+        if(!n){if(!zero.buffer){zero=buffer_create(65536);memset(zero.mapped,0,65536);buffer_flush_whole(&zero);immutable_buffer_bytes+=zero.capacity;}return (VkDescriptorBufferInfo){zero.buffer,0,65536};}
         return uniform_dynamic_split(b,uniform_read_cached(u->addr,n),dynamic_offset);}
     die("Unsupported Vulkan constant slot %u",b->slot);
 }
@@ -461,16 +612,16 @@ static VkDescriptorSet bind_shader(shader_entry *s,post_op *lifetime,uint32_t *d
             else {
                 uint32_t handle=shader_handle(b,s->stage,j);
                 images[j]=(VkDescriptorImageInfo){.sampler=sampler_get_for_type((handle>>20)&0xfff,type==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER?b->type:0),.imageLayout=VK_IMAGE_LAYOUT_GENERAL};
-                if(type!=VK_DESCRIPTOR_TYPE_SAMPLER){texture_descriptor descriptor=descriptor_texture(handle&0xfffff);
+                if(type!=VK_DESCRIPTOR_TYPE_SAMPLER){image_entry **slot=NULL;const texture_descriptor *descriptor=descriptor_texture_ptr(handle&0xfffff,&slot);
                     // 只读计数：游戏绑了句柄、端口却查不到登记，就会退回 1x1 替身贴图，整个四边形采到同一个颜色。
                     // Read-only counter: the game bound a handle the port cannot resolve, which falls back to a 1x1
                     // stand-in texture; the whole quad then samples one colour.
-                    if(handle&&!descriptor.valid){gpu_unregistered_textures++;if(gpu_unregistered_textures<=10||!(gpu_unregistered_textures%256))LOG("[vulkan-unregistered-tex] 绑定了未登记的贴图 id=%u handle=%#x shader=%s slot=%d（退回 1x1 替身）",handle&0xfffff,handle,s->key,b->binding);}
+                    if(UNLIKELY(handle&&!descriptor->valid)){gpu_unregistered_textures++;if(gpu_unregistered_textures<=10||!(gpu_unregistered_textures%256))LOG("[vulkan-unregistered-tex] 绑定了未登记的贴图 id=%u handle=%#x shader=%s slot=%d（退回 1x1 替身）",handle&0xfffff,handle,s->key,b->binding);}
                     VkAccessFlags access=VK_ACCESS_SHADER_READ_BIT;
                     // ImageStore 是位 2；保守保留读取权限，反射未单独标注 imageLoad。
                     // ImageStore is bit 2; conservatively retain reads because reflection does not separately flag imageLoad.
                     if(b->kind==4&&(b->flags&4))access|=VK_ACCESS_SHADER_WRITE_BIT;
-                    image_entry *e=descriptor_image(&descriptor,b->type,b->kind==4,shader_pipeline_stage(s),access);images[j].imageView=descriptor_view(&descriptor,e,b->type,b->kind==4);images[j].imageLayout=e->layout;}
+                    image_entry *e=descriptor_image_cached(descriptor,slot,b->type,b->kind==4,shader_pipeline_stage(s),access);images[j].imageView=descriptor_view(descriptor,e,b->type,b->kind==4);images[j].imageLayout=e->layout;}
                 w.pImageInfo=images;
             }
         }
@@ -613,7 +764,9 @@ static void dispatch_compute(const p_dispatch *d) {
     // (Mali dies inside its own code).
     int trace_dispatch=trace_dispatch_enabled();
     shader_mark_storage_images(s);
+    int heap_lease = dm_android_guest_heap_lease_begin ? dm_android_guest_heap_lease_begin() : 0;
     VkDescriptorSet set=bind_shader(s,NULL,dynamic_offsets,&dynamic_count);
+    if (heap_lease && dm_android_guest_heap_lease_end) dm_android_guest_heap_lease_end();
     // LocalSize Z 被折成 1 时，dispatch 的 Z 要按同样倍数放大，线程总数才不变。
     // When LocalSize Z was folded to 1, the dispatch Z must grow by the same factor to keep the thread count.
     uint32_t groups_z=d->z;
@@ -625,9 +778,13 @@ static void dispatch_compute(const p_dispatch *d) {
     vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,s->compute_pipeline);vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,s->compute_layout,0,1,&set,dynamic_count,dynamic_offsets);graphics_probe_dispatch(d);vkCmdDispatch(command,d->x,d->y,groups_z);gpu_snapshot_consumer_encoded();forward_record_outputs(output_scope,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     if(trace_dispatch)LOG("[vulkan-dispatch] %s recorded",s->key);
     graphics_probe_cs_outputs(s);
-    // 图像消费者由 image_access 精确同步；仅真实缓冲写回需要主机可见性屏障。
-    // image_access synchronizes image consumers precisely; only actual buffer writebacks need host visibility.
-    if(shader_host_writes(s)){VkMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT,.dstAccessMask=VK_ACCESS_HOST_READ_BIT};vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,NULL,0,NULL);}
+    // 图像消费者由 image_access 精确同步；缓冲写回延迟到批末合并单次 HOST 屏障，避免每次派发打断管线。
+    // image_access synchronizes image consumers; coalesce buffer writeback HOST barriers to batch end.
+    dirty_shader_writes = 1;
+    if(shader_host_writes(s)){
+        if(smart_barrier_enabled()) pending_host_read_barrier = 1;
+        else { VkMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT,.dstAccessMask=VK_ACCESS_HOST_READ_BIT};vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,NULL,0,NULL); }
+    }
 }
 
 #include "nvn_vulkan_draw.inc"

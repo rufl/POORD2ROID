@@ -192,7 +192,7 @@ def build_sharpen(build):
     words = struct.unpack("<" + "I" * (len(data) // 4), data)
     if words[0] != 0x07230203:
         sys.exit("Invalid sharpen vertex SPIR-V magic")
-    text = "// 从生产GLSL自动生成。| Generated from production GLSL.\n#pragma once\n#include <stdint.h>\n"
+    text = "// 从生产GLSL自动生成。| Generated from production GLSL.\n#pragma once\n#include <stdint.h>\n#define DM_VK_SHARPEN_PREROTATE_SPV 1\n"
     text += "static const uint32_t dm_vk_sharpen_vert_spv[] = {\n"
     text += "".join("    " + ",".join(f"0x{word:08x}u" for word in words[i:i+8]) + ",\n" for i in range(0,len(words),8))
     text += "};\n#define DM_VK_SHARPEN_VERT_SPV_BYTES (sizeof dm_vk_sharpen_vert_spv)\n"
@@ -270,6 +270,8 @@ def main():
                         help="明确构建不含 MaliSX2 的 APK")
     parser.add_argument("--touch-overlay-migration", type=Path,
                         help="embed normal and large complete Android touch overlays, selected on the next game launch")
+    parser.add_argument("--debuggable", action="store_true",
+                        help="keep android:debuggable=true on --game-run builds (default: false for release performance)")
     args = parser.parse_args()
     if re.fullmatch(r"v?\d+(\.\d+)*", args.version) and not args.game_run:
         parser.error("release versions require --game-run; probe APKs must use a non-release version")
@@ -439,6 +441,8 @@ def main():
         # Declare the game category only for the playable application, not the probe.
         source = (ROOT / "AndroidManifest.xml").read_text()
         source = source.replace('android:hasCode="false"', 'android:hasCode="true" android:appCategory="game"')
+        if not getattr(args, "debuggable", False):
+            source = source.replace('android:debuggable="true"', 'android:debuggable="false"', 1)
         # 版本写进清单：名字给人看，号码给系统判断升级。两处都要求恰好替换一次，清单改了会立刻报错。
         # The version goes into the manifest: the name is for people, the code is what the system compares for an
         # upgrade. Both must replace exactly once, so a change to the manifest fails loudly instead of silently.
